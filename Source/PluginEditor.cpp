@@ -1,0 +1,548 @@
+#include "PluginEditor.h"
+
+using namespace vintage;
+using atlas::EntryPtr;
+
+namespace
+{
+juce::String u (const char* s) { return juce::String::fromUTF8 (s); }
+enum Sort { byName = 1, darkFirst, brightFirst, bodyFirst, likeA };
+}
+
+AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
+    : AudioProcessorEditor (&p), proc (p), display (p, lnf)
+{
+    setLookAndFeel (&lnf);
+
+    setupButton (folderBtn, "Ordner", [this] { chooseFolder(); });
+    folderBtn.setTooltip (u ("IR-Ordner wählen, Unterordner werden mitgelesen"));
+    setupButton (favBtn, "Favoriten", [this] { favBtn.setToggleState (! favBtn.getToggleState(), juce::dontSendNotification); updateRows(); });
+    setupButton (prevBtn, "Vorige", [this] { step (-1); });
+    setupButton (nextBtn, "", [this] { step (1); });
+    nextBtn.setButtonText (u ("NÄCHSTE"));
+    setupButton (exportBtn, "WAV sichern", [this] { exportIr(); });
+    exportBtn.setTooltip (u ("Sichert genau die IR, die du gerade hörst, als neue Datei (24 Bit, Projekt-Samplerate)"));
+    setupButton (resetBtn, "", [this] { resetEdits(); });
+    resetBtn.setButtonText (u ("ZURÜCKSETZEN"));
+    resetBtn.setTooltip (u ("Alle Bearbeitungen auf neutral stellen"));
+
+    const char* modes[] = { "Kurve", "Impuls", "Karte" };
+    for (int i = 0; i < 3; ++i)
+        setupButton (modeBtns[(size_t) i], modes[i], [this, i] { setMode ((atlas::Display::Mode) i); });
+    for (int s = 0; s < 2; ++s)
+        setupButton (clearBtns[(size_t) s], "Leeren", [this, s] { proc.clearIr (s); });
+
+    search.setTextToShowWhenEmpty (u ("Suchen …"), cream.withAlpha (0.45f));
+    search.setFont (lnf.labelFontRegular (16.0f));
+    search.setColour (juce::TextEditor::backgroundColourId, juce::Colour (0xff1d1814));
+    search.setColour (juce::TextEditor::textColourId, cream);
+    search.setColour (juce::TextEditor::outlineColourId, juce::Colours::black);
+    search.setColour (juce::TextEditor::focusedOutlineColourId, gold);
+    search.setColour (juce::CaretComponent::caretColourId, gold);
+    search.setIndents (8, 6);
+    search.onTextChange = [this] { updateRows(); };
+    search.onEscapeKey = [this] { search.clear(); updateRows(); };
+    addAndMakeVisible (search);
+
+    sortBox.addItem ("Name", byName);
+    sortBox.addItem (u ("Dunkel zuerst"), darkFirst);
+    sortBox.addItem ("Hell zuerst", brightFirst);
+    sortBox.addItem ("Bauchig zuerst", bodyFirst);
+    sortBox.addItem (u ("Ähnlich wie A"), likeA);
+    sortBox.setSelectedId (byName, juce::dontSendNotification);
+    sortBox.onChange = [this] { updateRows(); list.scrollToEnsureRowIsOnscreen (0); };
+    addAndMakeVisible (sortBox);
+
+    list.setRowHeight (42);
+    list.setColour (juce::ListBox::backgroundColourId, juce::Colour (0xff15110e));
+    list.getVerticalScrollBar().setColour (juce::ScrollBar::thumbColourId, gold.withAlpha (0.7f));
+    list.addMouseListener (this, true);
+    addAndMakeVisible (list);
+
+    display.onPick = [this] (EntryPtr e) { pick (e); };
+    addAndMakeVisible (display);
+
+    addKnob ("blend", "A / B");
+    knobs.back()->slider.getProperties().set ("abScale", true);
+    addKnob ("size", u ("BOXENGRÖSSE"));
+    addKnob ("length", u ("LÄNGE"));
+    addKnob ("lowcut", "LOW CUT");
+    addKnob ("highcut", "HIGH CUT");
+    addKnob ("out", "AUSGANG");
+    setupSwitch (editSwitch, "edit", "BEARBEITET", "ORIGINAL");
+    setupSwitch (minSwitch, "minphase", "MINIMAL", "NORMAL");
+    setupSwitch (phaseSwitch, "phase_b", "GEDREHT", "NORMAL");
+
+    addAndMakeVisible (vuLeft);
+    addAndMakeVisible (vuRight);
+    setTarget (0);
+    setMode (atlas::Display::curve);
+
+    if (proc.library.getRoot() == juce::File())
+        if (const juce::File f (IrLibrary::settings().getValue ("ordner")); f.isDirectory())
+            proc.library.scan (f);
+
+    setSize (1200, 800);
+    refresh();
+    startTimerHz (60);
+}
+
+AtlasAudioProcessorEditor::~AtlasAudioProcessorEditor()
+{
+    stopTimer();
+    list.removeMouseListener (this);
+    setLookAndFeel (nullptr);
+}
+
+void AtlasAudioProcessorEditor::addKnob (const juce::String& id, const juce::String& name)
+{
+    auto k = std::make_unique<Knob>();
+    k->name = name;
+    k->slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+    k->slider.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+    k->slider.setRotaryParameters (juce::MathConstants<float>::pi * 1.2f, juce::MathConstants<float>::pi * 2.8f, true);
+    k->slider.setMouseDragSensitivity (220);
+    addAndMakeVisible (k->slider);
+    k->attachment = std::make_unique<SliderAttachment> (proc.apvts, id, k->slider);
+    if (auto* rp = proc.apvts.getParameter (id))
+        k->slider.setDoubleClickReturnValue (true, rp->convertFrom0to1 (rp->getDefaultValue()));
+    k->slider.onValueChange = [this] { display.repaint(); };
+    knobs.push_back (std::move (k));
+}
+
+void AtlasAudioProcessorEditor::setupSwitch (juce::ToggleButton& b, const juce::String& id, const juce::String& on, const juce::String& off)
+{
+    b.setButtonText ("x");
+    b.getProperties().set ("onText", on);
+    b.getProperties().set ("offText", off);
+    b.getProperties().set ("lamp", (int) lampAmber.getARGB());
+    addAndMakeVisible (b);
+    attachments.push_back (std::make_unique<ButtonAttachment> (proc.apvts, id, b));
+}
+
+void AtlasAudioProcessorEditor::setupButton (juce::TextButton& b, const juce::String& text, std::function<void()> f)
+{
+    b.setButtonText (text);
+    b.getProperties().set ("noLamp", true);
+    b.setColour (juce::TextButton::buttonOnColourId, gold);
+    b.onClick = std::move (f);
+    addAndMakeVisible (b);
+}
+
+void AtlasAudioProcessorEditor::setMode (atlas::Display::Mode m)
+{
+    display.setMode (m);
+    for (int i = 0; i < 3; ++i) modeBtns[(size_t) i].setToggleState (i == (int) m, juce::dontSendNotification);
+    repaint();
+}
+
+void AtlasAudioProcessorEditor::setTarget (int s) { target = s; repaint(); list.repaint(); }
+
+//==============================================================================
+void AtlasAudioProcessorEditor::chooseFolder()
+{
+    auto start = proc.library.getRoot();
+    if (! start.isDirectory()) start = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+    chooser = std::make_unique<juce::FileChooser> (u ("Ordner mit deinen IRs wählen"), start);
+    juce::Component::SafePointer<AtlasAudioProcessorEditor> safe (this);
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                          [safe] (const juce::FileChooser& fc) { if (safe != nullptr && fc.getResult().isDirectory()) safe->setFolder (fc.getResult()); });
+}
+
+void AtlasAudioProcessorEditor::setFolder (const juce::File& f)
+{
+    IrLibrary::settings().setValue ("ordner", f.getFullPathName());
+    IrLibrary::settings().saveIfNeeded();
+    proc.library.scan (f);
+}
+
+void AtlasAudioProcessorEditor::exportIr()
+{
+    proc.updateNow();
+    if (view.ir.empty()) { status = "Erst eine IR laden"; statusTicks = 240; repaint (infoArea); return; }
+    juce::String name = view.slot[0].loaded ? view.slot[0].name : view.slot[1].name;
+    if (view.slot[0].loaded && view.slot[1].loaded) name << " + " << view.slot[1].name;
+    const auto dir = proc.library.getRoot().isDirectory() ? proc.library.getRoot() : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+    chooser = std::make_unique<juce::FileChooser> ("Neue IR sichern", dir.getChildFile (juce::File::createLegalFileName (name + " (Atlas).wav")), "*.wav");
+    juce::Component::SafePointer<AtlasAudioProcessorEditor> safe (this);
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                          [safe] (const juce::FileChooser& fc)
+                          {
+                              if (safe == nullptr || fc.getResult() == juce::File()) return;
+                              const auto f = fc.getResult().withFileExtension ("wav");
+                              safe->status = safe->proc.exportWav (f) ? "Gesichert: " + f.getFileName() : juce::String ("Sichern fehlgeschlagen: ") + f.getFileName();
+                              safe->statusTicks = 360;
+                              if (f.isAChildOf (safe->proc.library.getRoot())) safe->proc.library.scan (safe->proc.library.getRoot());
+                              safe->repaint();
+                          });
+}
+
+void AtlasAudioProcessorEditor::resetEdits()
+{
+    juce::StringArray ids { "size", "length", "lowcut", "highcut", "minphase" };
+    for (int b = 0; b < AtlasAudioProcessor::numBands; ++b)
+        for (auto* w : { "freq", "gain", "q" }) ids.add (AtlasAudioProcessor::bandId (b, w));
+    for (auto& id : ids)
+    {
+        auto* p = proc.apvts.getParameter (id);
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->getDefaultValue());
+        p->endChangeGesture();
+    }
+    display.repaint();
+}
+
+//==============================================================================
+void AtlasAudioProcessorEditor::updateRows()
+{
+    const auto words = juce::StringArray::fromTokens (search.getText().trim(), true);
+    rows.clear();
+    for (auto& e : all)
+    {
+        if (favBtn.getToggleState() && ! IrLibrary::isFavourite (e->file)) continue;
+        const auto hay = e->folder + " " + e->name;
+        bool ok = true;
+        for (auto& w : words) ok = ok && hay.containsIgnoreCase (w.unquoted());
+        if (ok) rows.push_back (e);
+    }
+    auto sortBy = [this] (auto key) { std::stable_sort (rows.begin(), rows.end(), [&] (const EntryPtr& a, const EntryPtr& b) { return key (*a) < key (*b); }); };
+    std::sort (rows.begin(), rows.end(), [] (const EntryPtr& a, const EntryPtr& b)
+               { const int c = a->name.compareNatural (b->name); return c != 0 ? c < 0 : a->file.getFullPathName() < b->file.getFullPathName(); });
+    switch (sortBox.getSelectedId())
+    {
+        case darkFirst:   sortBy ([] (const IrEntry& e) { return e.bright; }); break;
+        case brightFirst: sortBy ([] (const IrEntry& e) { return -e.bright; }); break;
+        case bodyFirst:   sortBy ([] (const IrEntry& e) { return -e.body; }); break;
+        case likeA:       if (view.slot[0].loaded) sortBy ([this] (const IrEntry& e) { return irtools::distance (e.curve, view.slot[0].curve); }); break;
+        default: break;
+    }
+    list.updateContent();
+    list.repaint();
+    display.setEntries (rows);
+    repaint();
+}
+
+void AtlasAudioProcessorEditor::pick (int row) { if (juce::isPositiveAndBelow (row, (int) rows.size())) pick (rows[(size_t) row]); }
+void AtlasAudioProcessorEditor::pick (EntryPtr e) { proc.loadIr (target, e->file); }
+
+void AtlasAudioProcessorEditor::step (int delta)
+{
+    if (rows.empty()) return;
+    int cur = delta > 0 ? -1 : (int) rows.size();
+    for (size_t i = 0; i < rows.size(); ++i)
+        if (view.slot[(size_t) target].loaded && rows[i]->file == view.slot[(size_t) target].file) cur = (int) i;
+    const int next = juce::jlimit (0, (int) rows.size() - 1, cur + delta);
+    pick (next);
+    list.scrollToEnsureRowIsOnscreen (next);
+}
+
+void AtlasAudioProcessorEditor::listBoxItemClicked (int row, const juce::MouseEvent& e)
+{
+    if (! juce::isPositiveAndBelow (row, (int) rows.size())) return;
+    if (e.x < 30)
+    {
+        IrLibrary::toggleFavourite (rows[(size_t) row]->file);
+        if (favBtn.getToggleState()) updateRows(); else { list.repaintRow (row); display.repaint(); }
+        return;
+    }
+    pick (row);
+}
+
+void AtlasAudioProcessorEditor::paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool)
+{
+    if (! juce::isPositiveAndBelow (row, (int) rows.size())) return;
+    const auto& e = *rows[(size_t) row];
+    const bool isA = view.slot[0].loaded && view.slot[0].file == e.file, isB = view.slot[1].loaded && view.slot[1].file == e.file;
+    const auto mark = isA ? atlas::colourA : atlas::colourB;
+    if (isA || isB) { g.setColour (mark.withAlpha (0.20f)); g.fillRect (0, 0, w, h); }
+    g.setColour (cream.withAlpha (0.08f));
+    g.drawHorizontalLine (h - 1, 0.0f, (float) w);
+
+    juce::Path star;
+    star.addStar ({ 16.0f, (float) h * 0.5f }, 5, 3.4f, 8.0f);
+    if (IrLibrary::isFavourite (e.file)) { g.setColour (gold); g.fillPath (star); }
+    else { g.setColour (cream.withAlpha (0.35f)); g.strokePath (star, juce::PathStrokeType (1.0f)); }
+
+    // Kleine Kurve, 60 Hz – 12 kHz
+    const juce::Rectangle<float> mini ((float) w - 88.0f, 5.0f, 80.0f, (float) h - 11.0f);
+    juce::Path p;
+    bool first = true;
+    for (int i = 0; i < irtools::numPoints; i += 2)
+    {
+        const double f = irtools::pointFreq (i);
+        if (f < 60 || f > 12000) continue;
+        const float x = mini.getX() + mini.getWidth() * (float) (std::log (f / 60.0) / std::log (200.0));
+        const float y = mini.getY() + mini.getHeight() * (10.0f - juce::jlimit (-26.0f, 10.0f, e.curve[(size_t) i])) / 36.0f;
+        if (first) p.startNewSubPath (x, y); else p.lineTo (x, y);
+        first = false;
+    }
+    g.setColour (isA || isB ? mark : cream.withAlpha (0.75f));
+    g.strokePath (p, juce::PathStrokeType (1.4f));
+
+    const int tx = 32, tw = w - 88 - tx - 8;
+    g.setColour (cream);
+    g.setFont (lnf.labelFontRegular (15.0f));
+    g.drawText ((isA ? "A  " : isB ? "B  " : "") + e.name, tx, 3, tw, 20, juce::Justification::centredLeft, true);
+    g.setColour (cream.withAlpha (0.5f));
+    g.setFont (lnf.labelFontRegular (12.0f));
+    g.drawText (juce::String (juce::roundToInt (e.ms)) + " ms" + (e.folder.isNotEmpty() ? u ("  ·  ") + e.folder : juce::String()), tx, 21, tw, 16, juce::Justification::centredLeft, true);
+}
+
+// Zeile unter der Maus: ihre Kurve gestrichelt im Sichtfenster zeigen
+void AtlasAudioProcessorEditor::mouseMove (const juce::MouseEvent& e)
+{
+    if (e.eventComponent == this || ! list.isParentOf (e.eventComponent)) return;
+    const auto p = e.getEventRelativeTo (&list).getPosition();
+    const int r = list.getRowContainingPosition (p.x, p.y);
+    display.setPreview (juce::isPositiveAndBelow (r, (int) rows.size()) ? rows[(size_t) r] : nullptr);
+}
+void AtlasAudioProcessorEditor::mouseExit (const juce::MouseEvent& e) { if (e.eventComponent != this) display.setPreview (nullptr); }
+
+void AtlasAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.eventComponent != this) return;
+    for (int s = 0; s < 2; ++s)
+        if (plates[(size_t) s].contains (e.getPosition())) setTarget (s);
+}
+
+//==============================================================================
+void AtlasAudioProcessorEditor::refresh()
+{
+    const bool scanning = proc.library.isScanning();
+    if (const int v = proc.library.version.load(); v != libVersion || scanning != wasScanning)
+    {
+        libVersion = v; wasScanning = scanning;
+        all = proc.library.snapshot();
+        updateRows();
+    }
+    if (const int v = proc.viewVersion.load(); v != viewVersion)
+    {
+        viewVersion = v;
+        const auto oldA = view.slot[0].file;
+        view = proc.getView();
+        display.setView (view);
+        if (sortBox.getSelectedId() == likeA && oldA != view.slot[0].file && target == 1) updateRows();
+        list.repaint();
+        repaint();
+    }
+}
+
+void AtlasAudioProcessorEditor::timerCallback()
+{
+    vuLeft.update (proc.vuL.load(), proc.meterL.exchange (0.0f), 1.0f / 60.0f);
+    vuRight.update (proc.vuR.load(), proc.meterR.exchange (0.0f), 1.0f / 60.0f);
+    refresh();
+    if (statusTicks > 0 && --statusTicks == 0) { status = {}; repaint (infoArea); }
+}
+
+bool AtlasAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    for (auto& f : files)
+        if (juce::File (f).isDirectory() || IrLibrary::isIrFile (juce::File (f))) return true;
+    return false;
+}
+
+void AtlasAudioProcessorEditor::filesDropped (const juce::StringArray& files, int x, int y)
+{
+    int s = target;
+    for (int i = 0; i < 2; ++i) if (plates[(size_t) i].contains (x, y)) s = i;
+    int n = 0;
+    for (auto& path : files)
+    {
+        const juce::File f (path);
+        if (f.isDirectory()) { setFolder (f); return; }
+        if (IrLibrary::isIrFile (f) && n++ < 2) { proc.loadIr (s, f); s = 1 - s; }
+    }
+}
+
+//==============================================================================
+void AtlasAudioProcessorEditor::renderTextures()
+{
+    tolexImage = juce::Image (juce::Image::RGB, juce::jmax (1, getWidth()), juce::jmax (1, getHeight()), false);
+    {
+        juce::Image::BitmapData data (tolexImage, juce::Image::BitmapData::writeOnly);
+        juce::Random rnd (7);
+        for (int y = 0; y < tolexImage.getHeight(); ++y)
+            for (int x = 0; x < tolexImage.getWidth(); ++x)
+            {
+                const int n = rnd.nextInt (13) - 6 + (((x + y) % 4 == 0 || (x - y + 4096) % 4 == 0) ? -5 : 0);
+                data.setPixelColour (x, y, juce::Colour ((juce::uint8) (34 + n), (juce::uint8) (28 + n), (juce::uint8) (24 + n)));
+            }
+    }
+    faceplateImage = juce::Image (juce::Image::ARGB, faceplate.getWidth(), faceplate.getHeight(), true);
+    juce::Graphics g (faceplateImage);
+    const auto r = faceplateImage.getBounds().toFloat();
+    g.setGradientFill (juce::ColourGradient (cream.brighter (0.06f), 0, 0, creamDark, 0, r.getHeight(), false));
+    g.fillRoundedRectangle (r, 6.0f);
+    juce::Random rnd (3);
+    for (int y = 0; y < faceplate.getHeight(); ++y)
+    {
+        g.setColour ((rnd.nextBool() ? juce::Colours::white : juce::Colour (0xff6b5534)).withAlpha (0.015f + rnd.nextFloat() * 0.035f));
+        g.drawHorizontalLine (y, 0.0f, r.getWidth());
+    }
+    g.setGradientFill (juce::ColourGradient (juce::Colours::transparentBlack, r.getCentreX(), r.getCentreY(), juce::Colour (0x30694a1c), 0, 0, true));
+    g.fillRoundedRectangle (r, 6.0f);
+}
+
+void AtlasAudioProcessorEditor::drawEngraved (juce::Graphics& g, const juce::String& text, juce::Rectangle<float> r, juce::Font f, juce::Justification j)
+{
+    g.setFont (f);
+    g.setColour (juce::Colours::white.withAlpha (0.55f));
+    g.drawText (text, r.translated (0.0f, 1.0f), j);
+    g.setColour (ink);
+    g.drawText (text, r, j);
+}
+
+void AtlasAudioProcessorEditor::drawPlate (juce::Graphics& g, int s)
+{
+    const auto r = plates[(size_t) s].toFloat();
+    const auto& si = view.slot[(size_t) s];
+    const bool sel = s == target;
+    g.setColour (juce::Colours::black.withAlpha (0.35f));
+    g.fillRoundedRectangle (r.translated (1.0f, 2.0f), 4.0f);
+    g.setGradientFill (juce::ColourGradient (juce::Colour (0xff2c2520), 0, r.getY(), juce::Colour (0xff120f0c), 0, r.getBottom(), false));
+    g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (sel ? gold : juce::Colours::black);
+    g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, sel ? 2.4f : 1.0f);
+    VintageLookAndFeel::drawJewel (g, juce::Rectangle<float> (20, 20).withCentre ({ r.getX() + 20.0f, r.getCentreY() }), s == 0 ? lampRed : lampGreen, si.loaded);
+
+    auto t = r.withTrimmedLeft (40.0f).withTrimmedRight (88.0f);
+    g.setColour (logo.withAlpha (si.loaded ? 1.0f : 0.5f));
+    g.setFont (lnf.labelFont (16.0f, 0.02f));
+    g.drawFittedText (juce::String (s == 0 ? "A   " : "B   ") + (si.loaded ? si.name : juce::String ("keine IR")), t.removeFromTop (26.0f).withTrimmedTop (4.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.75f);
+    g.setFont (lnf.labelFontRegular (12.5f));
+    g.setColour (si.error.isNotEmpty() ? atlas::colourA : logo.withAlpha (0.6f));
+    g.drawText (si.error.isNotEmpty() ? si.error : (sel ? u ("Auswahl lädt hierher") + (si.loaded ? u ("  ·  ") + si.details : juce::String())
+                                                          : (si.loaded ? si.details : u ("Zum Wählen anklicken"))), t.withTrimmedBottom (3.0f), juce::Justification::centredLeft);
+}
+
+void AtlasAudioProcessorEditor::paint (juce::Graphics& g)
+{
+    g.drawImageAt (tolexImage, 0, 0);
+    const auto scriptF = lnf.scriptFont (64.0f);
+    const juce::Rectangle<float> logoArea (40.0f, 8.0f, 400.0f, 84.0f);
+    g.setFont (scriptF);
+    g.setColour (juce::Colours::black.withAlpha (0.55f));
+    g.drawText ("Klangbild", logoArea.translated (2.0f, 3.0f), juce::Justification::centredLeft);
+    g.setColour (logo);
+    g.drawText ("Klangbild", logoArea, juce::Justification::centredLeft);
+    const float sw = (float) juce::GlyphArrangement::getStringWidthInt (scriptF, "Klangbild");
+    g.setColour (gold);
+    g.setFont (lnf.labelFont (26.0f, 0.35f));
+    g.drawText ("ATLAS", juce::Rectangle<float> (logoArea.getX() + sw + 14.0f, 38.0f, 180.0f, 40.0f), juce::Justification::centredLeft);
+    g.setColour (logo.withAlpha (0.55f));
+    g.setFont (lnf.labelFont (12.0f, 0.3f));
+    g.drawText (u ("IR-SAMMLUNG SEHEN · WÄHLEN · FORMEN"), juce::Rectangle<float> (44.0f, 96.0f, 460.0f, 16.0f), juce::Justification::centredLeft);
+
+    const auto fp = faceplate.toFloat();
+    g.setColour (juce::Colours::black.withAlpha (0.6f));
+    g.fillRoundedRectangle (fp.expanded (4.0f).translated (0, 2.0f), 9.0f);
+    g.setGradientFill (juce::ColourGradient (gold.brighter (0.3f), 0, fp.getY(), gold.darker (0.6f), 0, fp.getBottom(), false));
+    g.fillRoundedRectangle (fp.expanded (3.0f), 8.0f);
+    g.drawImageAt (faceplateImage, faceplate.getX(), faceplate.getY());
+    g.setColour (juce::Colours::black.withAlpha (0.35f));
+    g.drawRoundedRectangle (fp, 6.0f, 1.0f);
+    for (auto [x, y, a] : { std::tuple { fp.getX() + 11.0f, fp.getY() + 11.0f, 0.4f }, std::tuple { fp.getRight() - 11.0f, fp.getY() + 11.0f, 1.3f },
+                            std::tuple { fp.getX() + 11.0f, fp.getBottom() - 11.0f, 2.2f }, std::tuple { fp.getRight() - 11.0f, fp.getBottom() - 11.0f, 0.9f } })
+        VintageLookAndFeel::drawScrew (g, { x, y }, 5.0f, a);
+
+    drawEngraved (g, "BIBLIOTHEK", libArea.toFloat().withHeight (32.0f), lnf.labelFont (18.0f, 0.2f), juce::Justification::centredLeft);
+    const float dx = (float) (libArea.getRight() + workArea.getX()) * 0.5f;
+    g.setColour (ink.withAlpha (0.35f));
+    g.drawVerticalLine ((int) dx, (float) libArea.getY(), (float) libArea.getBottom());
+    g.setColour (juce::Colours::white.withAlpha (0.45f));
+    g.drawVerticalLine ((int) dx + 1, (float) libArea.getY(), (float) libArea.getBottom());
+
+    juce::String count;
+    if (proc.library.getRoot() == juce::File()) count = u ("Wähle einen Ordner oder zieh ihn hierher");
+    else if (proc.library.isScanning())         count = "Lese " + juce::String (proc.library.done.load()) + " von " + juce::String (proc.library.total.load()) + u (" …");
+    else
+    {
+        count = juce::String ((int) rows.size()) + (rows.size() != all.size() ? " von " + juce::String ((int) all.size()) : juce::String()) + " IRs";
+        if (proc.library.skipped > 0) count << u (" · ") << proc.library.skipped.load() << u (" übersprungen (zu lang oder nicht lesbar)");
+    }
+    g.setColour (ink);
+    g.setFont (lnf.labelFontRegular (13.0f));
+    g.drawFittedText (count, countArea, juce::Justification::centredLeft, 1, 0.8f);
+
+    for (int s = 0; s < 2; ++s) drawPlate (g, s);
+
+    juce::String info = status;
+    if (info.isEmpty())
+        switch (display.getMode())
+        {
+            case atlas::Display::map:     info = u ("Punkt anklicken: lädt in das gewählte Fach"); break;
+            case atlas::Display::impulse: info = u ("Goldene Linie ziehen: IR kürzen"); break;
+            case atlas::Display::curve:
+            default:                      info = view.alignment.isNotEmpty() ? view.alignment : u ("Punkte ziehen · Mausrad: Güte · Doppelklick: neutral"); break;
+        }
+    g.setColour (ink);
+    g.drawFittedText (info, infoArea, juce::Justification::centredRight, 1, 0.8f);
+
+    for (auto& k : knobs)
+    {
+        const auto sb = k->slider.getBounds().toFloat();
+        drawEngraved (g, k->name, { sb.getX() - 10.0f, sb.getBottom() - 4.0f, sb.getWidth() + 20.0f, 18.0f }, lnf.labelFont (13.0f, 0.1f), juce::Justification::centred);
+        g.setColour (inkLight.darker (0.3f));
+        g.setFont (lnf.labelFontRegular (12.5f));
+        g.drawText (k->slider.getTextFromValue (k->slider.getValue()), juce::Rectangle<float> (sb.getX(), sb.getBottom() + 13.0f, sb.getWidth(), 15.0f), juce::Justification::centred);
+    }
+    const std::pair<juce::ToggleButton*, const char*> sws[] = { { &editSwitch, "KLANG" }, { &minSwitch, "PHASE" }, { &phaseSwitch, "PHASE B" } };
+    for (auto& [b, name] : sws)
+        drawEngraved (g, name, b->getBounds().toFloat().withWidth (62.0f).translated (-62.0f, 0.0f), lnf.labelFont (12.0f, 0.08f), juce::Justification::centredLeft);
+}
+
+void AtlasAudioProcessorEditor::resized()
+{
+    const int W = getWidth();
+    vuRight.setBounds (W - 36 - 200, 14, 200, 122);
+    vuLeft.setBounds (W - 36 - 416, 14, 200, 122);
+    faceplate = { 24, 152, W - 48, getHeight() - 170 };
+    auto inner = faceplate.reduced (24, 16);
+    libArea = inner.removeFromLeft (310);
+    inner.removeFromLeft (28);
+    workArea = inner;
+
+    auto l = libArea;
+    auto head = l.removeFromTop (34);
+    folderBtn.setBounds (head.removeFromRight (92));
+    l.removeFromTop (8);
+    search.setBounds (l.removeFromTop (32));
+    l.removeFromTop (6);
+    auto tools = l.removeFromTop (32);
+    favBtn.setBounds (tools.removeFromRight (100));
+    tools.removeFromRight (6);
+    sortBox.setBounds (tools);
+    l.removeFromTop (8);
+    auto foot = l.removeFromBottom (34);
+    nextBtn.setBounds (foot.removeFromRight (150));
+    prevBtn.setBounds (foot.removeFromLeft (150));
+    countArea = l.removeFromBottom (24);
+    list.setBounds (l);
+
+    auto w = workArea;
+    auto top = w.removeFromTop (52);
+    for (int s = 0; s < 2; ++s)
+    {
+        plates[(size_t) s] = s == 0 ? top.removeFromLeft ((workArea.getWidth() - 14) / 2) : top.withTrimmedLeft (14);
+        clearBtns[(size_t) s].setBounds (plates[(size_t) s].withTrimmedLeft (plates[(size_t) s].getWidth() - 80).reduced (4, 10));
+    }
+    w.removeFromTop (8);
+    auto bar = w.removeFromTop (32);
+    for (auto& b : modeBtns) { b.setBounds (bar.removeFromLeft (92)); bar.removeFromLeft (6); }
+    infoArea = bar.withTrimmedLeft (12);
+    w.removeFromTop (6);
+
+    auto bottom = w.removeFromBottom (166);
+    display.setBounds (w);
+    auto right = bottom.removeFromRight (190).withTrimmedTop (8);
+    for (auto* b : { &editSwitch, &minSwitch, &phaseSwitch }) b->setBounds (right.removeFromTop (36).withTrimmedLeft (62));
+    right.removeFromTop (8);
+    auto btns = right.removeFromTop (36);
+    resetBtn.setBounds (btns.removeFromLeft (94));
+    exportBtn.setBounds (btns.withTrimmedLeft (4));
+    bottom.removeFromRight (8);
+    const int kw = bottom.getWidth() / (int) knobs.size();
+    for (auto& k : knobs) k->slider.setBounds (bottom.removeFromLeft (kw).withTrimmedTop (8).withHeight (124));
+    renderTextures();
+}

@@ -1,0 +1,90 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
+#include "IrTools.h"
+#include "Library.h"
+
+class AtlasAudioProcessor : public juce::AudioProcessor, private juce::Timer
+{
+public:
+    static constexpr int numBands = 4;
+
+    AtlasAudioProcessor();
+    ~AtlasAudioProcessor() override;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return JucePlugin_Name; }
+    bool acceptsMidi() const override  { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.5; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    //==========================================================================
+    bool loadIr (int slot, const juce::File&);
+    void clearIr (int slot);
+    bool exportWav (const juce::File&) const;     // genau die IR, die gerade zu hören ist (24 Bit)
+    void updateNow();                             // Regleränderungen sofort übernehmen
+
+    struct SlotInfo { bool loaded = false; juce::String name, details, error; juce::File file; irtools::Curve curve {}; };
+    struct View
+    {
+        std::array<SlotInfo, 2> slot;
+        irtools::Curve curve {};
+        irtools::Buf ir;
+        double rate = 48000;
+        juce::String alignment;
+    };
+    View getView() const;
+    std::atomic<int> viewVersion { 0 };
+
+    // Filterkette der Bearbeitung – für Ton und Anzeige dieselbe
+    std::vector<eq::Coeffs> editFilters (double rate) const;
+    float value (const char* id) const { return apvts.getRawParameterValue (id)->load(); }
+    static juce::String bandId (int band, const char* what) { return "b" + juce::String (band + 1) + "_" + what; }
+
+    juce::AudioProcessorValueTreeState apvts;
+    IrLibrary library;
+    std::atomic<float> vuL { 0 }, vuR { 0 }, meterL { 0 }, meterR { 0 };
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+    void timerCallback() override;
+    void rebuild (bool force);
+    std::vector<float> editSnapshot() const;
+
+    struct Slot { irtools::Buf raw; double rate = 48000; juce::File file; juce::String error; bool loaded = false; int serial = 0; };
+    std::array<Slot, 2> slots;
+    mutable juce::CriticalSection lock;            // wird nie im Audio-Thread benutzt
+    int serial = 0;
+    std::vector<float> lastSnapshot;
+
+    // Zwischenstand vor Mischung und EQ, damit Ziehen im Graph flüssig bleibt
+    std::array<irtools::Buf, 2> stage;
+    std::array<std::vector<double>, 2> stageKey;
+    View view;
+
+    juce::dsp::Convolution conv;
+    std::atomic<bool> active { false };
+    juce::SmoothedValue<float> smOut;
+    std::atomic<float>* pOut = nullptr;
+    float vuStateL = 0, vuStateR = 0, vuCoef = 0.001f;
+    double sr = 48000.0;
+    int maxBlock = 512;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AtlasAudioProcessor)
+};
