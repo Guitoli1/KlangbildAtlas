@@ -52,6 +52,15 @@ public:
     View getView() const;
     std::atomic<int> viewVersion { 0 };
 
+    //==========================================================================
+    // Mikrofonfahrt (Message-Thread)
+    void setSeries (mic::Series);                 // leer = keine
+    mic::Series getSeries() const { const juce::ScopedLock sl (lock); return series; }
+    irtools::Curve seriesCurve (float position) const;
+    void setMicMode (bool);                       // true = die Fahrt ist zu hören statt Fach A und B
+    static void sortByBrightness (mic::Series&);
+    std::atomic<int> seriesVersion { 0 };
+
     // Filterkette der Bearbeitung – für Ton und Anzeige dieselbe
     std::vector<eq::Coeffs> editFilters (double rate) const;
     float value (const char* id) const { return apvts.getRawParameterValue (id)->load(); }
@@ -77,6 +86,13 @@ private:
     std::array<irtools::Buf, 2> stage;
     std::array<std::vector<double>, 2> stageKey;
     View view;
+
+    mic::Series series;
+    std::vector<irtools::Buf> raster;
+    std::array<mic::Fir, 2> fir;                  // links, rechts
+    std::atomic<bool> micOn { false };
+    bool micMode = false;
+    void updateFir();
 
     juce::dsp::Convolution conv;
     std::atomic<bool> active { false };

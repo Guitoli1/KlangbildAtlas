@@ -5,6 +5,8 @@
 #include "VintageUI.h"
 #include "NamData.h"
 #include "BoxFit.h"
+#include "MicView.h"
+#include "Tidy.h"
 
 namespace atlas
 {
@@ -16,7 +18,7 @@ const juce::Colour colourA { 0xffff7a5c }, colourB { 0xff9ddc62 }, colourMix { 0
 class Display : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    enum Mode { curve = 0, impulse, map };
+    enum Mode { curve = 0, impulse, map, microphone };
 
     Display (AtlasAudioProcessor& p, VintageLookAndFeel& l) : proc (p), lnf (l) {}
 
@@ -118,6 +120,11 @@ private:
     void chooseFolder();
     void setFolder (const juce::File&);
     void exportIr();
+    void addStation();
+    void findSeries();
+    void saveSeries();
+    void openSeries (const juce::File&);
+    void say (const juce::String&);
     void resetEdits();
     void renderTextures();
     void drawEngraved (juce::Graphics&, const juce::String&, juce::Rectangle<float>, juce::Font, juce::Justification);
@@ -136,12 +143,17 @@ private:
     int statusTicks = 0;
 
     juce::TextButton folderBtn, favBtn, prevBtn, nextBtn, exportBtn, resetBtn;
-    std::array<juce::TextButton, 3> modeBtns;
+    juce::TextButton tidyBtn;
+    std::array<juce::TextButton, 4> modeBtns;
     std::array<juce::TextButton, 2> clearBtns;
     juce::TextEditor search;
     juce::ComboBox sortBox;
     juce::ListBox list { {}, this };
     atlas::Display display;
+    atlas::MicView micView { proc, lnf };
+    kb::Tidy tidy { lnf };
+    std::vector<atlas::EntryPtr> tidyList;
+    int hiddenCount = 0;
     std::vector<std::unique_ptr<Knob>> knobs;
     juce::ToggleButton editSwitch, minSwitch, phaseSwitch;
     std::vector<std::unique_ptr<ButtonAttachment>> attachments;

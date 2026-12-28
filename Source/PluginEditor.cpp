@@ -16,6 +16,9 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
 
     setupButton (folderBtn, "Ordner", [this] { chooseFolder(); });
     folderBtn.setTooltip (u ("IR-Ordner wählen, Unterordner werden mitgelesen"));
+    setupButton (tidyBtn, "", [this] { if (display.getMode() == atlas::Display::microphone) setMode (atlas::Display::curve); tidy.open(); });
+    tidyBtn.setButtonText (u ("AUFRÄUMEN"));
+    tidyBtn.setTooltip (u ("Doppelte und fast gleiche IRs finden und ausblenden"));
     setupButton (favBtn, "Favoriten", [this] { favBtn.setToggleState (! favBtn.getToggleState(), juce::dontSendNotification); updateRows(); });
     setupButton (prevBtn, "Vorige", [this] { step (-1); });
     setupButton (nextBtn, "", [this] { step (1); });
@@ -26,8 +29,8 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     resetBtn.setButtonText (u ("ZURÜCKSETZEN"));
     resetBtn.setTooltip (u ("Alle Bearbeitungen auf neutral stellen"));
 
-    const char* modes[] = { "Kurve", "Impuls", "Karte" };
-    for (int i = 0; i < 3; ++i)
+    const char* modes[] = { "Kurve", "Impuls", "Karte", "Mikrofon" };
+    for (int i = 0; i < 4; ++i)
         setupButton (modeBtns[(size_t) i], modes[i], [this, i] { setMode ((atlas::Display::Mode) i); });
     for (int s = 0; s < 2; ++s)
         setupButton (clearBtns[(size_t) s], "Leeren", [this, s] { proc.clearIr (s); });
@@ -64,6 +67,32 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
 
     display.onPick = [this] (EntryPtr e) { pick (e); };
     addAndMakeVisible (display);
+    micView.onAdd = [this] { addStation(); };
+    micView.onFind = [this] { findSeries(); };
+    micView.onSave = [this] { saveSeries(); };
+    addChildComponent (micView);
+
+    tidy.word = "IRs";
+    tidy.hidden = &IrLibrary::hidden();
+    tidy.getItems = [this]
+    {
+        tidyList.clear();
+        std::vector<kb::TidyItem> r;
+        for (auto& e : all)
+        {
+            if (e->stations > 0 || ! e->file.existsAsFile()) continue;
+            tidyList.push_back (e);
+            kb::TidyItem t;
+            t.file = e->file; t.name = e->name; t.info = e->folder; t.curve = e->curve; t.bright = e->bright;
+            t.colour = cream; t.favourite = IrLibrary::isFavourite (e->file);
+            r.push_back (std::move (t));
+        }
+        return r;
+    };
+    tidy.getDistance = [this] { return [l = tidyList] (int a, int b) { return irtools::distance (l[(size_t) a]->curve, l[(size_t) b]->curve); }; };
+    tidy.onAudition = [this] (const juce::File& f) { proc.loadIr (target, f); };
+    tidy.onChanged = [this] { updateRows(); };
+    addChildComponent (tidy);
 
     addKnob ("blend", "A / B");
     knobs.back()->slider.getProperties().set ("abScale", true);
@@ -79,7 +108,8 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     addAndMakeVisible (vuLeft);
     addAndMakeVisible (vuRight);
     setTarget (0);
-    setMode (atlas::Display::curve);
+    setMode ((bool) proc.apvts.state.getProperty ("fahrtAn", false) ? atlas::Display::microphone : atlas::Display::curve);
+    IrLibrary::hidden().reload();
 
     if (proc.library.getRoot() == juce::File())
         if (const juce::File f (IrLibrary::settings().getValue ("ordner")); f.isDirectory())
@@ -135,7 +165,10 @@ void AtlasAudioProcessorEditor::setupButton (juce::TextButton& b, const juce::St
 void AtlasAudioProcessorEditor::setMode (atlas::Display::Mode m)
 {
     display.setMode (m);
-    for (int i = 0; i < 3; ++i) modeBtns[(size_t) i].setToggleState (i == (int) m, juce::dontSendNotification);
+    display.setVisible (m != atlas::Display::microphone);
+    micView.setVisible (m == atlas::Display::microphone);
+    proc.setMicMode (m == atlas::Display::microphone);
+    for (int i = 0; i < 4; ++i) modeBtns[(size_t) i].setToggleState (i == (int) m, juce::dontSendNotification);
     repaint();
 }
 
@@ -180,6 +213,109 @@ void AtlasAudioProcessorEditor::exportIr()
                           });
 }
 
+//==============================================================================
+void AtlasAudioProcessorEditor::say (const juce::String& s) { status = s; statusTicks = 420; repaint (infoArea); }
+
+void AtlasAudioProcessorEditor::openSeries (const juce::File& f)
+{
+    mic::Series s;
+    if (! mic::Series::load (f, s)) { say ("Nicht lesbar: " + f.getFileName()); return; }
+    proc.setSeries (std::move (s));
+    setMode (atlas::Display::microphone);
+}
+
+void AtlasAudioProcessorEditor::addStation()
+{
+    proc.updateNow();
+    const auto v = proc.getView();
+    if (v.ir.empty()) { say ("Erst eine IR in Fach A laden"); return; }
+    juce::String name = v.slot[0].loaded ? v.slot[0].name : v.slot[1].name;
+    if (v.slot[0].loaded && v.slot[1].loaded) name << " + " << v.slot[1].name;
+    auto s = proc.getSeries();
+    if ((int) s.stations.size() >= mic::maxStations) return;
+    s.stations.push_back (mic::makeStation (name, v.ir, v.rate));
+    proc.setSeries (std::move (s));
+}
+
+// Weitere Mikrofonstellungen derselben Box: gleicher Ordner, und der Name unterscheidet sich nur an einer Stelle.
+// Gibt es das nicht, zählen alle IRs des Ordners, die ähnlich genug klingen, um dieselbe Box zu sein.
+void AtlasAudioProcessorEditor::findSeries()
+{
+    const auto& a = view.slot[0];
+    if (! a.loaded) { say (u ("Erst eine IR aus der Reihe in Fach A laden")); return; }
+    auto split = [] (const juce::String& n)
+    {
+        juce::StringArray t; juce::String part; int kind = -1;
+        for (auto c : n)
+        {
+            const int k = juce::CharacterFunctions::isDigit (c) ? 0 : juce::CharacterFunctions::isLetter (c) ? 1 : 2;
+            if (k != kind && part.isNotEmpty()) { t.add (part); part.clear(); }
+            kind = k; part << juce::String::charToString (c);
+        }
+        if (part.isNotEmpty()) t.add (part);
+        return t;
+    };
+    std::vector<EntryPtr> same, best;
+    for (auto& e : all) if (e->stations == 0 && e->file.getParentDirectory() == a.file.getParentDirectory()) same.push_back (e);
+    const auto own = split (a.file.getFileNameWithoutExtension());
+    for (int k = 0; k < own.size(); ++k)
+    {
+        std::vector<EntryPtr> hit;
+        for (auto& e : same)
+        {
+            const auto t = split (e->name);
+            bool ok = t.size() == own.size();
+            for (int i = 0; ok && i < t.size(); ++i) ok = i == k || t[i].equalsIgnoreCase (own[i]);
+            if (ok) hit.push_back (e);
+        }
+        if (hit.size() > best.size()) best = hit;
+    }
+    if (best.size() < 3)
+    {
+        best.clear();
+        for (auto& e : same) if (irtools::distance (e->curve, a.curve) < 6.0f) best.push_back (e);
+    }
+    std::sort (best.begin(), best.end(), [] (const EntryPtr& x, const EntryPtr& y) { return x->bright > y->bright; });
+    // praktisch gleiche Stellungen nur einmal, dann höchstens acht, gleichmäßig verteilt
+    std::vector<EntryPtr> pick;
+    for (auto& e : best) { bool twin = false; for (auto& p : pick) twin = twin || irtools::distance (p->curve, e->curve) < 0.4f; if (! twin) pick.push_back (e); }
+    if (pick.size() < 2) { say (u ("Keine Reihe gefunden. Leg die Stellungen mit STATION DAZU von Hand an")); return; }
+    if ((int) pick.size() > mic::maxStations)
+    {
+        std::vector<EntryPtr> p;
+        for (int i = 0; i < mic::maxStations; ++i) p.push_back (pick[(size_t) juce::roundToInt ((double) i * (double) (pick.size() - 1) / (mic::maxStations - 1))]);
+        pick = p;
+    }
+    mic::Series s;
+    for (auto& e : pick)
+    {
+        irtools::Buf m; double r = 48000;
+        if (IrLibrary::read (e->file, m, r)) s.stations.push_back (mic::makeStation (e->name, m, r));
+    }
+    if (s.stations.size() < 2) { say ("Dateien nicht lesbar"); return; }
+    s.name = a.file.getParentDirectory().getFileName();
+    const int n = (int) s.stations.size();
+    proc.setSeries (std::move (s));
+    say (juce::String (n) + u (" Stellungen gefunden, von hell nach dunkel geordnet"));
+}
+
+void AtlasAudioProcessorEditor::saveSeries()
+{
+    auto s = proc.getSeries();
+    if (s.stations.size() < 2) { say (u ("Eine Fahrt braucht mindestens zwei Stationen")); return; }
+    const auto dir = proc.library.getRoot().isDirectory() ? proc.library.getRoot() : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+    chooser = std::make_unique<juce::FileChooser> ("Mikrofonfahrt sichern", dir.getChildFile (juce::File::createLegalFileName ((s.name.isNotEmpty() ? s.name : s.stations[0].name) + " Mikrofonfahrt.kbmic")), "*.kbmic");
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                          [safe = juce::Component::SafePointer<AtlasAudioProcessorEditor> (this), s] (const juce::FileChooser& fc) mutable
+                          {
+                              if (safe == nullptr || fc.getResult() == juce::File()) return;
+                              const auto f = fc.getResult().withFileExtension ("kbmic");
+                              s.name = f.getFileNameWithoutExtension();
+                              safe->say (s.save (f) ? "Gesichert: " + f.getFileName() + u (". In Box oder Kanalzug laden") : "Sichern fehlgeschlagen: " + f.getFileName());
+                              if (f.isAChildOf (safe->proc.library.getRoot())) safe->proc.library.scan (safe->proc.library.getRoot());
+                          });
+}
+
 void AtlasAudioProcessorEditor::resetEdits()
 {
     juce::StringArray ids { "size", "length", "lowcut", "highcut", "minphase" };
@@ -198,10 +334,12 @@ void AtlasAudioProcessorEditor::resetEdits()
 //==============================================================================
 void AtlasAudioProcessorEditor::updateRows()
 {
+    hiddenCount = 0;
     const auto words = juce::StringArray::fromTokens (search.getText().trim(), true);
     rows.clear();
     for (auto& e : all)
     {
+        if (IrLibrary::hidden().has (e->file)) { ++hiddenCount; continue; }
         if (favBtn.getToggleState() && ! IrLibrary::isFavourite (e->file)) continue;
         const auto hay = e->folder + " " + e->name;
         bool ok = true;
@@ -263,7 +401,7 @@ bool AtlasAudioProcessorEditor::findAmp()
 }
 
 void AtlasAudioProcessorEditor::pick (int row) { if (juce::isPositiveAndBelow (row, (int) rows.size())) pick (rows[(size_t) row]); }
-void AtlasAudioProcessorEditor::pick (EntryPtr e) { proc.loadIr (target, e->file); }
+void AtlasAudioProcessorEditor::pick (EntryPtr e) { if (e->stations > 0) openSeries (e->file); else proc.loadIr (target, e->file); }
 
 void AtlasAudioProcessorEditor::step (int delta)
 {
@@ -391,6 +529,7 @@ void AtlasAudioProcessorEditor::filesDropped (const juce::StringArray& files, in
     {
         const juce::File f (path);
         if (f.isDirectory()) { setFolder (f); return; }
+        if (mic::isSeriesFile (f)) { openSeries (f); return; }
         if (IrLibrary::isIrFile (f) && n++ < 2) { proc.loadIr (s, f); s = 1 - s; }
     }
 }
@@ -498,7 +637,9 @@ void AtlasAudioProcessorEditor::paint (juce::Graphics& g)
     else if (proc.library.isScanning())         count = "Lese " + juce::String (proc.library.done.load()) + " von " + juce::String (proc.library.total.load()) + u (" …");
     else
     {
-        count = juce::String ((int) rows.size()) + (rows.size() != all.size() ? " von " + juce::String ((int) all.size()) : juce::String()) + " IRs";
+        const int n = (int) all.size() - hiddenCount;
+        count = juce::String ((int) rows.size()) + ((int) rows.size() != n ? " von " + juce::String (n) : juce::String()) + " IRs";
+        if (hiddenCount > 0) count << u (" · ") << hiddenCount << " ausgeblendet";
         if (proc.library.skipped > 0) count << u (" · ") << proc.library.skipped.load() << u (" übersprungen (zu lang oder nicht lesbar)");
     }
     g.setColour (ink);
@@ -512,6 +653,7 @@ void AtlasAudioProcessorEditor::paint (juce::Graphics& g)
         switch (display.getMode())
         {
             case atlas::Display::map:     info = u ("Punkt anklicken: lädt in das gewählte Fach"); break;
+            case atlas::Display::microphone: info = u ("Mikrofon ziehen · Rechtsklick auf eine Station: verschieben, entfernen"); break;
             case atlas::Display::impulse: info = u ("Goldene Linie ziehen: IR kürzen"); break;
             case atlas::Display::curve:
             default:                      info = view.alignment.isNotEmpty() ? view.alignment : u ("Punkte ziehen · Mausrad: Güte · Doppelklick: neutral"); break;
@@ -545,7 +687,9 @@ void AtlasAudioProcessorEditor::resized()
 
     auto l = libArea;
     auto head = l.removeFromTop (34);
-    folderBtn.setBounds (head.removeFromRight (92));
+    folderBtn.setBounds (head.removeFromRight (84));
+    head.removeFromRight (6);
+    tidyBtn.setBounds (head.removeFromRight (100));
     l.removeFromTop (8);
     search.setBounds (l.removeFromTop (32));
     l.removeFromTop (6);
@@ -575,6 +719,8 @@ void AtlasAudioProcessorEditor::resized()
 
     auto bottom = w.removeFromBottom (166);
     display.setBounds (w);
+    micView.setBounds (w);
+    tidy.setBounds (faceplate.reduced (8));
     auto right = bottom.removeFromRight (190).withTrimmedTop (8);
     for (auto* b : { &editSwitch, &minSwitch, &phaseSwitch }) b->setBounds (right.removeFromTop (36).withTrimmedLeft (62));
     right.removeFromTop (8);

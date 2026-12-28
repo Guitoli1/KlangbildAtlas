@@ -49,6 +49,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AtlasAudioProcessor::createL
     add ("lowcut", "Low Cut", logRange (20.0f, 400.0f), 20.0f, hzAttr());
     add ("highcut", "High Cut", logRange (2000.0f, 20000.0f), 20000.0f, hzAttr());
     add ("out", "Ausgang", { -24.0f, 12.0f, 0.01f }, 0.0f, dbAttr());
+    add ("mic", "Mikrofon", { 0.0f, 100.0f, 0.01f }, 50.0f, text ([] (float v) { return juce::String (juce::roundToInt (v)) + " %"; }));
     addBool ("edit", "Bearbeitung", true);
     addBool ("minphase", "Minimalphase", false);
     addBool ("phase_b", "Phase B umkehren", false);
@@ -181,6 +182,54 @@ void AtlasAudioProcessor::rebuild (bool force)
     viewVersion++;
 }
 
+//==============================================================================
+void AtlasAudioProcessor::setSeries (mic::Series s)
+{
+    auto g = s.grid();
+    juce::MemoryOutputStream os;
+    if (! s.isEmpty()) s.write (os);
+    const juce::ScopedLock sl (lock);
+    series = std::move (s); raster = std::move (g);
+    apvts.state.setProperty ("fahrt", os.getMemoryBlock().toBase64Encoding(), nullptr);
+    updateFir();
+    seriesVersion++;
+}
+
+void AtlasAudioProcessor::updateFir()
+{
+    if (raster.empty()) micOn = false;
+    else
+    {
+        for (auto& f : fir) f.set (raster, sr);
+        micOn = micMode;
+    }
+}
+
+void AtlasAudioProcessor::setMicMode (bool on)
+{
+    const juce::ScopedLock sl (lock);
+    micMode = on;
+    micOn = on && ! raster.empty();
+    apvts.state.setProperty ("fahrtAn", on, nullptr);
+}
+
+irtools::Curve AtlasAudioProcessor::seriesCurve (float p) const
+{
+    const juce::ScopedLock sl (lock);
+    if (raster.empty()) return {};
+    const float x = juce::jlimit (0.0f, 1.0f, p) * (float) (raster.size() - 1);
+    const size_t i = juce::jmin (raster.size() - 1, (size_t) x), k = juce::jmin (raster.size() - 1, i + 1);
+    auto ir = raster[i];
+    for (size_t j = 0; j < ir.size(); ++j) ir[j] += (x - (float) i) * (raster[k][j] - ir[j]);
+    return irtools::analyse (ir, mic::rate);
+}
+
+void AtlasAudioProcessor::sortByBrightness (mic::Series& s)
+{
+    std::stable_sort (s.stations.begin(), s.stations.end(), [] (const mic::Station& a, const mic::Station& b)
+                      { return irtools::brightness (irtools::analyse (a.ir, mic::rate)) > irtools::brightness (irtools::analyse (b.ir, mic::rate)); });
+}
+
 bool AtlasAudioProcessor::loadIr (int s, const juce::File& file)
 {
     irtools::Buf m; double rate = 48000;
@@ -243,6 +292,8 @@ void AtlasAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     sr = sampleRate;
     maxBlock = juce::jmax (32, samplesPerBlock);
     rebuild (rateChanged);
+    for (auto& f : fir) f.prepare (sr);
+    if (rateChanged) updateFir();
     conv.prepare ({ sr, (juce::uint32) maxBlock, 2 });
     conv.reset();
     smOut.reset (sr, 0.03);
@@ -261,7 +312,12 @@ void AtlasAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
         buffer.copyFrom (1, 0, buffer, 0, 0, total);
     const int nCh = juce::jmin (2, outCh);
 
-    if (active.load())
+    if (micOn.load())
+    {
+        const float p = value ("mic") * 0.01f;
+        for (int c = 0; c < nCh; ++c) fir[(size_t) c].process (buffer.getWritePointer (c), total, p);
+    }
+    else if (active.load())
         for (int pos = 0; pos < total; pos += maxBlock)
         {
             juce::dsp::AudioBlock<float> block (buffer.getArrayOfWritePointers(), (size_t) nCh, (size_t) pos, (size_t) juce::jmin (maxBlock, total - pos));
@@ -301,6 +357,18 @@ void AtlasAudioProcessor::setStateInformation (const void* data, int size)
         return;
     const auto tree = juce::ValueTree::fromXml (*xml);
     apvts.replaceState (tree);
+    {
+        mic::Series s;
+        juce::MemoryBlock mb;
+        if (mb.fromBase64Encoding (tree.getProperty ("fahrt").toString()) && mb.getSize() > 0)
+        {
+            juce::MemoryInputStream is (mb, false);
+            mic::Series::read (is, s);
+        }
+        const bool on = tree.getProperty ("fahrtAn", false);
+        setSeries (std::move (s));
+        setMicMode (on);
+    }
     for (int s = 0; s < 2; ++s)
     {
         const auto path = tree.getProperty (pathIds[s]).toString();

@@ -15,10 +15,13 @@ daraus neue IRs. Audio Unit für Logic Pro (außerdem VST3 und Standalone), geba
 | **Kurve** | Frequenzgang von A (rot), B (grün) und dem Ergebnis (hell). Vier EQ-Punkte sowie Low und High Cut direkt ziehen; Mausrad ändert die Güte, Doppelklick stellt neutral. Maus über einer Listenzeile zeigt deren Kurve gestrichelt |
 | **Impuls** | Zeitverlauf des Ergebnisses; goldene Linie ziehen kürzt die IR |
 | **Karte** | Jede IR als Punkt: links dunkel, rechts hell, unten schlank, oben bauchig. Anklicken lädt |
+| **Mikrofon** | Mehrere IRs derselben Box werden zu einer Fahrt, z. B. von der Mitte zum Rand. *Reihe finden* sucht die Stellungen im Ordner selbst, *Station dazu* nimmt den jetzigen Klang. Mikrofon ziehen, der Klang wandert stufenlos mit. *Fahrt sichern* schreibt eine `.kbmic`-Datei für Klangbild Box und den Kanalzug |
+| **Aufräumen** | Findet IRs, die doppelt sind oder praktisch gleich klingen, und zeigt sie in Gruppen. Einer je Gruppe bleibt, die übrigen blendest du aus: Sie verschwinden aus allen Klangbild-Listen, **die Dateien bleiben liegen** und alte Projekte klingen wie bisher. *Ausgeblendete* holt sie zurück. Rechtsklick legt eine einzelne Datei nach Rückfrage in den Papierkorb |
 | **Regler** | A/B, **Boxengröße** (70–140 %, verschiebt die Resonanzen), Länge, Low Cut, High Cut, Ausgang |
 | **Schalter** | Klang *Bearbeitet/Original*, Phase *Minimal/Normal* (Minimalphase entfernt den Vorlauf), Phase B |
 | **WAV sichern** | Schreibt genau die IR, die gerade zu hören ist: Mono, 24 Bit, in der Projekt-Samplerate. Die Originale bleiben unverändert |
 
+- Die Zwischenstufen einer Mikrofonfahrt sind berechnet, nicht gemessen: Der Frequenzgang wandert gleichmäßig von Station zu Station. Bis zu acht Stationen.
 - WAV, AIFF, FLAC. Dateien über 5 Sekunden gelten nicht als Boxen-IR und werden übersprungen; Stereo-IRs werden zu Mono gemischt.
 - Alle IRs werden auf gleiche Energie gebracht, damit der Vergleich nicht an der Lautstärke hängt.
 - Keine Latenz. Das Projekt merkt sich die Pfade der IRs, nicht die Dateien selbst.
