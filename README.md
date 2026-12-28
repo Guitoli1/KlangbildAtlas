@@ -10,7 +10,7 @@ daraus neue IRs. Audio Unit für Logic Pro (außerdem VST3 und Standalone), geba
 
 | Bereich | Was passiert |
 |---|---|
-| **Bibliothek** | Ordner wählen (Unterordner inklusive) oder hineinziehen. Suchen, Favoriten, sortieren nach Name, dunkel/hell, bauchig oder **ähnlich wie A**. Klick lädt in das gewählte Fach, mit *Vorige/Nächste* durchhören |
+| **Bibliothek** | Ordner wählen (Unterordner inklusive) oder hineinziehen. Suchen, Favoriten, sortieren nach Name, dunkel/hell, bauchig oder **ähnlich wie A**. **Passt zum Amp** stellt die IRs nach vorn, die mit deinem zuletzt in Kompass, Duo oder Kanalzug geladenen Amp am besten klingen (grün auf der Karte). Klick lädt in das gewählte Fach, mit *Vorige/Nächste* durchhören |
 | **Fach A / B** | Das goldene Fach ist gewählt, Anklicken wechselt. Beide werden automatisch zeitlich und in der Polarität ausgerichtet |
 | **Kurve** | Frequenzgang von A (rot), B (grün) und dem Ergebnis (hell). Vier EQ-Punkte sowie Low und High Cut direkt ziehen; Mausrad ändert die Güte, Doppelklick stellt neutral. Maus über einer Listenzeile zeigt deren Kurve gestrichelt |
 | **Impuls** | Zeitverlauf des Ergebnisses; goldene Linie ziehen kürzt die IR |

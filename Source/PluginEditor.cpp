@@ -6,7 +6,7 @@ using atlas::EntryPtr;
 namespace
 {
 juce::String u (const char* s) { return juce::String::fromUTF8 (s); }
-enum Sort { byName = 1, darkFirst, brightFirst, bodyFirst, likeA };
+enum Sort { byName = 1, darkFirst, brightFirst, bodyFirst, likeA, fitBalanced, fitCutting, fitSoft };
 }
 
 AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
@@ -49,6 +49,9 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     sortBox.addItem ("Hell zuerst", brightFirst);
     sortBox.addItem ("Bauchig zuerst", bodyFirst);
     sortBox.addItem (u ("Ähnlich wie A"), likeA);
+    sortBox.addItem ("Passt zum Amp: ausgewogen", fitBalanced);
+    sortBox.addItem ("Passt zum Amp: setzt sich durch", fitCutting);
+    sortBox.addItem ("Passt zum Amp: rund und weich", fitSoft);
     sortBox.setSelectedId (byName, juce::dontSendNotification);
     sortBox.onChange = [this] { updateRows(); list.scrollToEnsureRowIsOnscreen (0); };
     addAndMakeVisible (sortBox);
@@ -208,7 +211,31 @@ void AtlasAudioProcessorEditor::updateRows()
     auto sortBy = [this] (auto key) { std::stable_sort (rows.begin(), rows.end(), [&] (const EntryPtr& a, const EntryPtr& b) { return key (*a) < key (*b); }); };
     std::sort (rows.begin(), rows.end(), [] (const EntryPtr& a, const EntryPtr& b)
                { const int c = a->name.compareNatural (b->name); return c != 0 ? c < 0 : a->file.getFullPathName() < b->file.getFullPathName(); });
-    switch (sortBox.getSelectedId())
+    display.dotColour = nullptr;
+    const int mode = sortBox.getSelectedId();
+    if (mode >= fitBalanced)
+    {
+        if (findAmp())
+        {
+            std::map<juce::String, float> fit;
+            std::vector<float> devs;
+            for (auto& e : rows) { const float d = boxfit::deviation (ampCurve, e->curve, mode - fitBalanced); fit[e->file.getFullPathName()] = d; devs.push_back (d); }
+            sortBy ([&fit] (const IrEntry& e) { return fit[e.file.getFullPathName()]; });
+            std::sort (devs.begin(), devs.end());
+            auto limit = [&devs] (double part) { return devs.empty() ? 0.0f : devs[(size_t) juce::jmin ((double) devs.size() - 1.0, part * (double) devs.size())]; };
+            // Rang in der eigenen Sammlung: grün = beste 5 %, gelb = beste 25 %, der Rest wird blasser
+            display.dotColour = [fit, a = limit (0.05), b = limit (0.25), c = limit (0.5)] (const IrEntry& e)
+            {
+                const auto it = fit.find (e.file.getFullPathName());
+                const float d = it != fit.end() ? it->second : 99.0f;
+                return d <= a ? juce::Colour (0xff9ddc62) : d <= b ? juce::Colour (0xffd8d060) : d <= c ? juce::Colour (0xff9a8058) : juce::Colour (0xff5f5248);
+            };
+            status = ampHasCab ? u ("In „") + amp.getFileNameWithoutExtension() + u ("“ steckt schon eine Box") : u ("Passend zu: ") + amp.getFileNameWithoutExtension();
+        }
+        else status = u ("Amp unbekannt: erst in Kompass, Duo oder Kanalzug einen Amp aus der Karte laden");
+        statusTicks = 600;
+    }
+    switch (mode)
     {
         case darkFirst:   sortBy ([] (const IrEntry& e) { return e.bright; }); break;
         case brightFirst: sortBy ([] (const IrEntry& e) { return -e.bright; }); break;
@@ -220,6 +247,19 @@ void AtlasAudioProcessorEditor::updateRows()
     list.repaint();
     display.setEntries (rows);
     repaint();
+}
+
+bool AtlasAudioProcessorEditor::findAmp()
+{
+    amp = kompass::lastAmp();
+    kompass::Cache::Item it;
+    auto& c = kompass::Cache::get();
+    if (! amp.existsAsFile()) return false;
+    if (! c.find (amp, it)) { c.refresh(); if (! c.find (amp, it)) return false; }
+    if (it.broken) return false;
+    ampCurve = it.m.loud;
+    ampHasCab = it.m.cab > 0.5f;
+    return true;
 }
 
 void AtlasAudioProcessorEditor::pick (int row) { if (juce::isPositiveAndBelow (row, (int) rows.size())) pick (rows[(size_t) row]); }

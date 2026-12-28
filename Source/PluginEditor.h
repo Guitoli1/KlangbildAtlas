@@ -3,6 +3,8 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
 #include "VintageUI.h"
+#include "NamData.h"
+#include "BoxFit.h"
 
 namespace atlas
 {
@@ -24,6 +26,7 @@ public:
     void setEntries (std::vector<EntryPtr> e);
     void setPreview (EntryPtr e) { if (e != preview) { preview = e; repaint(); } }
     std::function<void (EntryPtr)> onPick;
+    std::function<juce::Colour (const IrEntry&)> dotColour;          // gesetzt = Punkte danach färben („Passt zum Amp“)
 
     void paint (juce::Graphics&) override;
     void mouseMove (const juce::MouseEvent&) override;
@@ -107,6 +110,7 @@ private:
     void mouseExit (const juce::MouseEvent&) override;
     void timerCallback() override;
     void updateRows();
+    bool findAmp();                       // Messwerte des zuletzt in Duo, Kompass oder Kanalzug geladenen Amps holen
     void pick (int row);
     void pick (atlas::EntryPtr);
     void step (int delta);
@@ -123,6 +127,9 @@ private:
     VintageLookAndFeel lnf;
     AtlasAudioProcessor::View view;
     std::vector<atlas::EntryPtr> all, rows;
+    juce::File amp;
+    irtools::Curve ampCurve {};
+    bool ampHasCab = false;
     int target = 0, libVersion = -1, viewVersion = -1, lastDone = -1;
     bool wasScanning = false;
     juce::String status;
