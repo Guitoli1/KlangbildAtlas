@@ -23,6 +23,8 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     favBtn.setTooltip (u ("Nur zeigen, was du mit Sternen oder einer Notiz versehen hast"));
     addChildComponent (ratingPopup);
     IrLibrary::ratings().reload();
+    setupButton (blindBtn, "Blindtest", [this] { blind.open(); });
+    blindBtn.setTooltip (u ("Zwei bis vier IRs ohne Namen vergleichen und nur nach Gehör bewerten"));
     setupButton (prevBtn, "Vorige", [this] { step (-1); });
     setupButton (nextBtn, "", [this] { step (1); });
     nextBtn.setButtonText (u ("NÄCHSTE"));
@@ -97,6 +99,7 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     tidy.onAudition = [this] (const juce::File& f) { proc.loadIr (target, f); };
     tidy.onChanged = [this] { updateRows(); };
     addChildComponent (tidy);
+    setupBlindTest();
 
     addKnob ("blend", "A / B");
     knobs.back()->slider.getProperties().set ("abScale", true);
@@ -127,6 +130,7 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
 AtlasAudioProcessorEditor::~AtlasAudioProcessorEditor()
 {
     stopTimer();
+    blind.finish();                                                  // mitten im Test geschlossen: alles wie vorher
     list.removeMouseListener (this);
     setLookAndFeel (nullptr);
 }
@@ -428,6 +432,72 @@ void AtlasAudioProcessorEditor::rate (int row)
                       [this] { if (filter.isOn() || sortBox.getSelectedId() == starsFirst) updateRows(); else { list.repaint(); display.repaint(); } });
 }
 
+kb::BlindItem AtlasAudioProcessorEditor::blindItem (const EntryPtr& e) const { return { e->file, e->name, e->folder, gold, e->curve }; }
+void AtlasAudioProcessorEditor::updateBlindButton()
+{
+    const int n = blind.numPicks();
+    blindBtn.setButtonText (n > 0 ? "BLINDTEST " + juce::String (n) : juce::String ("BLINDTEST"));
+    blindBtn.setToggleState (n > 0, juce::dontSendNotification);
+}
+
+void AtlasAudioProcessorEditor::setupBlindTest()
+{
+    blind.word = "IRs";
+    blind.ratings = &IrLibrary::ratings();
+    blind.onPicksChanged = [this] { updateBlindButton(); updateRows(); };
+    blind.propose = [this] (kb::BlindTest::Source source, int count, juce::String& problem)
+    {
+        refresh();
+        const auto& a = view.slot[0];
+        std::vector<EntryPtr> list;
+        for (auto& e : source == kb::BlindTest::random ? rows : all)
+        {
+            if (! e->file.existsAsFile() || e->stations > 0 || IrLibrary::hidden().has (e->file)) continue;
+            if (source == kb::BlindTest::favourites && IrLibrary::ratings().stars (e->file) == 0) continue;
+            list.push_back (e);
+        }
+        std::vector<kb::BlindItem> r;
+        if (source == kb::BlindTest::similar && ! a.loaded) { problem = u ("Lade erst eine IR in Fach A"); return r; }
+        if (list.size() < 2) { problem = source == kb::BlindTest::favourites ? u ("Vergib erst ein paar Sterne, dann treten deine Lieblinge an") : u ("Dafür stehen zu wenige in der Liste"); return r; }
+
+        std::vector<int> order ((size_t) list.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+        juce::Random rng { juce::Time::currentTimeMillis() };
+        for (size_t i = order.size() - 1; i > 0; --i) std::swap (order[i], order[(size_t) rng.nextInt ((int) i + 1)]);
+        const auto apart = [&list] (int x, int y) { return irtools::distance (list[(size_t) x]->curve, list[(size_t) y]->curve); };
+        if (source == kb::BlindTest::favourites)
+            std::stable_sort (order.begin(), order.end(), [&] (int x, int y) { return IrLibrary::ratings().stars (list[(size_t) x]->file) > IrLibrary::ratings().stars (list[(size_t) y]->file); });
+        if (source == kb::BlindTest::similar)
+        {
+            int own = -1;
+            for (size_t i = 0; i < list.size(); ++i) if (list[i]->file == a.file) own = (int) i;
+            if (own < 0) { problem = u ("A liegt nicht in der Sammlung"); return r; }
+            std::stable_sort (order.begin(), order.end(), [&] (int x, int y) { return (x == own ? -1.0f : apart (own, x)) < (y == own ? -1.0f : apart (own, y)); });
+        }
+        for (int i : kb::pickDistinct (order, count, 0.8f, apart)) r.push_back (blindItem (list[(size_t) i]));
+        return r;
+    };
+    blind.onBegin = [this]
+    {
+        refresh();
+        for (size_t s = 0; s < 2; ++s) blindBefore[s] = view.slot[s].loaded ? view.slot[s].file : juce::File();
+        blindMode = (int) display.getMode();
+        if (blindMode == atlas::Display::microphone) setMode (atlas::Display::curve);
+        proc.clearIr (1);
+    };
+    blind.onEnd = [this]
+    {
+        for (int s = 0; s < 2; ++s)
+            if (blindBefore[(size_t) s] != juce::File()) proc.loadIr (s, blindBefore[(size_t) s]); else proc.clearIr (s);
+        setMode ((atlas::Display::Mode) blindMode);
+        setTarget (0);
+    };
+    blind.onPlay = [this] (const juce::File& f) { proc.loadIr (0, f); };
+    blind.onChoose = [this] (const juce::File& f) { proc.loadIr (0, f); };
+    addChildComponent (blind);
+    updateBlindButton();
+}
+
 void AtlasAudioProcessorEditor::setFilter (kb::RatingFilter f)
 {
     filter = f;
@@ -439,12 +509,29 @@ void AtlasAudioProcessorEditor::setFilter (kb::RatingFilter f)
 void AtlasAudioProcessorEditor::listBoxItemClicked (int row, const juce::MouseEvent& e)
 {
     if (! juce::isPositiveAndBelow (row, (int) rows.size())) return;
-    if (e.x < 30 || e.mods.isPopupMenu())
-    {
-        rate (row);
-        return;
-    }
+    if (e.mods.isPopupMenu()) { rowMenu (row); return; }
+    if (e.x < 30) { rate (row); return; }
     pick (row);
+}
+
+void AtlasAudioProcessorEditor::rowMenu (int row)
+{
+    juce::PopupMenu m; m.setLookAndFeel (&lnf);
+    const auto e = rows[(size_t) row];
+    if (e->stations > 0) m.addItem (4, u ("Mikrofonfahrt öffnen"));
+    else { m.addItem (1, "In Fach A laden"); m.addItem (2, "In Fach B laden"); m.addItem (7, blind.isPicked (e->file) ? "Aus dem Blindtest nehmen" : "In den Blindtest"); }
+    m.addSeparator();
+    m.addItem (6, u ("Sterne und Notiz …"));
+    m.addItem (3, "Im Finder zeigen");
+    m.showMenuAsync (juce::PopupMenu::Options().withMousePosition(), [safe = juce::Component::SafePointer<AtlasAudioProcessorEditor> (this), e] (int r)
+    {
+        if (safe == nullptr) return;
+        if (r == 1 || r == 2) safe->proc.loadIr (r - 1, e->file);
+        if (r == 3) e->file.revealToUser();
+        if (r == 4) safe->openSeries (e->file);
+        if (r == 6) for (int i = 0; i < (int) safe->rows.size(); ++i) if (safe->rows[(size_t) i]->file == e->file) { safe->rate (i); break; }
+        if (r == 7 && ! safe->blind.toggle (safe->blindItem (e))) safe->say (u ("Mehr als vier passen nicht in einen Blindtest"));
+    });
 }
 
 void AtlasAudioProcessorEditor::paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool)
@@ -719,8 +806,9 @@ void AtlasAudioProcessorEditor::resized()
     sortBox.setBounds (tools);
     l.removeFromTop (8);
     auto foot = l.removeFromBottom (34);
-    nextBtn.setBounds (foot.removeFromRight (150));
-    prevBtn.setBounds (foot.removeFromLeft (150));
+    nextBtn.setBounds (foot.removeFromRight (94));
+    prevBtn.setBounds (foot.removeFromLeft (94));
+    blindBtn.setBounds (foot.reduced (6, 0));
     countArea = l.removeFromBottom (24);
     list.setBounds (l);
 
@@ -741,6 +829,7 @@ void AtlasAudioProcessorEditor::resized()
     display.setBounds (w);
     micView.setBounds (w);
     tidy.setBounds (faceplate.reduced (8));
+    blind.setBounds (faceplate.reduced (8));
     auto right = bottom.removeFromRight (190).withTrimmedTop (8);
     for (auto* b : { &editSwitch, &minSwitch, &phaseSwitch }) b->setBounds (right.removeFromTop (36).withTrimmedLeft (62));
     right.removeFromTop (8);

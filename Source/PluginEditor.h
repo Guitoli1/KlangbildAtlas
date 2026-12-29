@@ -4,6 +4,7 @@
 #include "PluginProcessor.h"
 #include "VintageUI.h"
 #include "RatingUI.h"
+#include "BlindTest.h"
 #include "NamData.h"
 #include "BoxFit.h"
 #include "MicView.h"
@@ -97,6 +98,7 @@ public:
     int getNumRows() override { return (int) rows.size(); }
 
     void setFilter (kb::RatingFilter);               // auch für Tests
+    kb::BlindTest& getBlindTest() { return blind; }
 private:
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
@@ -114,6 +116,10 @@ private:
     void mouseExit (const juce::MouseEvent&) override;
     void timerCallback() override;
     void rate (int row);
+    void setupBlindTest();
+    void rowMenu (int row);
+    kb::BlindItem blindItem (const atlas::EntryPtr&) const;
+    void updateBlindButton();
     void updateRows();
     bool findAmp();                       // Messwerte des zuletzt in Duo, Kompass oder Kanalzug geladenen Amps holen
     void pick (int row);
@@ -146,7 +152,7 @@ private:
     int statusTicks = 0;
 
     juce::TextButton folderBtn, favBtn, prevBtn, nextBtn, exportBtn, resetBtn;
-    juce::TextButton tidyBtn;
+    juce::TextButton tidyBtn, blindBtn;
     std::array<juce::TextButton, 4> modeBtns;
     std::array<juce::TextButton, 2> clearBtns;
     juce::TextEditor search;
@@ -157,6 +163,9 @@ private:
     atlas::Display display;
     atlas::MicView micView { proc, lnf };
     kb::Tidy tidy { lnf };
+    kb::BlindTest blind { lnf };
+    std::array<juce::File, 2> blindBefore;                           // was vor dem Blindtest in den Fächern lag
+    int blindMode = 0;
     std::vector<atlas::EntryPtr> tidyList;
     int hiddenCount = 0;
     std::vector<std::unique_ptr<Knob>> knobs;
