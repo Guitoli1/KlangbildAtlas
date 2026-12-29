@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
 #include "VintageUI.h"
+#include "RatingUI.h"
 #include "NamData.h"
 #include "BoxFit.h"
 #include "MicView.h"
@@ -95,6 +96,7 @@ public:
     void refresh();                       // auch für Tests
     int getNumRows() override { return (int) rows.size(); }
 
+    void setFilter (kb::RatingFilter);               // auch für Tests
 private:
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
@@ -111,6 +113,7 @@ private:
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
     void timerCallback() override;
+    void rate (int row);
     void updateRows();
     bool findAmp();                       // Messwerte des zuletzt in Duo, Kompass oder Kanalzug geladenen Amps holen
     void pick (int row);
@@ -148,6 +151,8 @@ private:
     std::array<juce::TextButton, 2> clearBtns;
     juce::TextEditor search;
     juce::ComboBox sortBox;
+    kb::RatingFilter filter;
+    kb::RatingPopup ratingPopup { lnf };
     juce::ListBox list { {}, this };
     atlas::Display display;
     atlas::MicView micView { proc, lnf };

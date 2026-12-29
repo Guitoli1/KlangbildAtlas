@@ -337,7 +337,7 @@ void Display::paintMap (juce::Graphics& g)
     }
     for (auto& e : entries)
     {
-        const bool fav = IrLibrary::isFavourite (e->file);
+        const bool fav = IrLibrary::ratings().stars (e->file) >= 4;
         g.setColour (dotColour ? dotColour (*e) : fav ? gold : cream.withAlpha (0.55f));
         const float d = fav ? 8.0f : 6.0f;
         g.fillEllipse (juce::Rectangle<float> (d, d).withCentre (dotPosition (e->bright, e->body)));

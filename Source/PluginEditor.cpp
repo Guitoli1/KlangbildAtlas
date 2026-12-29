@@ -6,7 +6,7 @@ using atlas::EntryPtr;
 namespace
 {
 juce::String u (const char* s) { return juce::String::fromUTF8 (s); }
-enum Sort { byName = 1, darkFirst, brightFirst, bodyFirst, likeA, fitBalanced, fitCutting, fitSoft };
+enum Sort { byName = 1, darkFirst, brightFirst, bodyFirst, likeA, starsFirst, fitBalanced, fitCutting, fitSoft };
 }
 
 AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
@@ -19,7 +19,10 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     setupButton (tidyBtn, "", [this] { if (display.getMode() == atlas::Display::microphone) setMode (atlas::Display::curve); tidy.open(); });
     tidyBtn.setButtonText (u ("AUFRÄUMEN"));
     tidyBtn.setTooltip (u ("Doppelte und fast gleiche IRs finden und ausblenden"));
-    setupButton (favBtn, "Favoriten", [this] { favBtn.setToggleState (! favBtn.getToggleState(), juce::dontSendNotification); updateRows(); });
+    setupButton (favBtn, "STERNE", [this] { kb::RatingFilter::choose (lnf, favBtn, filter, [this] (kb::RatingFilter f) { setFilter (f); }); });
+    favBtn.setTooltip (u ("Nur zeigen, was du mit Sternen oder einer Notiz versehen hast"));
+    addChildComponent (ratingPopup);
+    IrLibrary::ratings().reload();
     setupButton (prevBtn, "Vorige", [this] { step (-1); });
     setupButton (nextBtn, "", [this] { step (1); });
     nextBtn.setButtonText (u ("NÄCHSTE"));
@@ -48,6 +51,7 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     addAndMakeVisible (search);
 
     sortBox.addItem ("Name", byName);
+    sortBox.addItem ("Beste zuerst", starsFirst);
     sortBox.addItem (u ("Dunkel zuerst"), darkFirst);
     sortBox.addItem ("Hell zuerst", brightFirst);
     sortBox.addItem ("Bauchig zuerst", bodyFirst);
@@ -84,7 +88,7 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
             tidyList.push_back (e);
             kb::TidyItem t;
             t.file = e->file; t.name = e->name; t.info = e->folder; t.curve = e->curve; t.bright = e->bright;
-            t.colour = cream; t.favourite = IrLibrary::isFavourite (e->file);
+            t.colour = cream; t.favourite = IrLibrary::ratings().stars (e->file) >= 3;
             r.push_back (std::move (t));
         }
         return r;
@@ -340,8 +344,9 @@ void AtlasAudioProcessorEditor::updateRows()
     for (auto& e : all)
     {
         if (IrLibrary::hidden().has (e->file)) { ++hiddenCount; continue; }
-        if (favBtn.getToggleState() && ! IrLibrary::isFavourite (e->file)) continue;
-        const auto hay = e->folder + " " + e->name;
+        const auto& rating = IrLibrary::ratings().get (e->file);
+        if (! filter.passes (rating)) continue;
+        const auto hay = e->folder + " " + e->name + " " + rating.note;
         bool ok = true;
         for (auto& w : words) ok = ok && hay.containsIgnoreCase (w.unquoted());
         if (ok) rows.push_back (e);
@@ -375,6 +380,7 @@ void AtlasAudioProcessorEditor::updateRows()
     }
     switch (mode)
     {
+        case starsFirst:  sortBy ([] (const IrEntry& e) { return -IrLibrary::ratings().stars (e.file); }); break;
         case darkFirst:   sortBy ([] (const IrEntry& e) { return e.bright; }); break;
         case brightFirst: sortBy ([] (const IrEntry& e) { return -e.bright; }); break;
         case bodyFirst:   sortBy ([] (const IrEntry& e) { return -e.body; }); break;
@@ -414,13 +420,28 @@ void AtlasAudioProcessorEditor::step (int delta)
     list.scrollToEnsureRowIsOnscreen (next);
 }
 
+void AtlasAudioProcessorEditor::rate (int row)
+{
+    if (! juce::isPositiveAndBelow (row, (int) rows.size())) return;
+    const auto at = list.getRowPosition (row, true).translated (list.getX(), list.getY());
+    ratingPopup.open (IrLibrary::ratings(), rows[(size_t) row]->file, rows[(size_t) row]->name, { at.getX() + 34, at.getY() - 20 },
+                      [this] { if (filter.isOn() || sortBox.getSelectedId() == starsFirst) updateRows(); else { list.repaint(); display.repaint(); } });
+}
+
+void AtlasAudioProcessorEditor::setFilter (kb::RatingFilter f)
+{
+    filter = f;
+    favBtn.setButtonText (f.text());
+    favBtn.setToggleState (f.isOn(), juce::dontSendNotification);
+    updateRows();
+}
+
 void AtlasAudioProcessorEditor::listBoxItemClicked (int row, const juce::MouseEvent& e)
 {
     if (! juce::isPositiveAndBelow (row, (int) rows.size())) return;
-    if (e.x < 30)
+    if (e.x < 30 || e.mods.isPopupMenu())
     {
-        IrLibrary::toggleFavourite (rows[(size_t) row]->file);
-        if (favBtn.getToggleState()) updateRows(); else { list.repaintRow (row); display.repaint(); }
+        rate (row);
         return;
     }
     pick (row);
@@ -436,10 +457,8 @@ void AtlasAudioProcessorEditor::paintListBoxItem (int row, juce::Graphics& g, in
     g.setColour (cream.withAlpha (0.08f));
     g.drawHorizontalLine (h - 1, 0.0f, (float) w);
 
-    juce::Path star;
-    star.addStar ({ 16.0f, (float) h * 0.5f }, 5, 3.4f, 8.0f);
-    if (IrLibrary::isFavourite (e.file)) { g.setColour (gold); g.fillPath (star); }
-    else { g.setColour (cream.withAlpha (0.35f)); g.strokePath (star, juce::PathStrokeType (1.0f)); }
+    const auto& rating = IrLibrary::ratings().get (e.file);
+    kb::paintRating (g, lnf, { 16.0f, (float) h * 0.5f }, rating);
 
     // Kleine Kurve, 60 Hz – 12 kHz
     const juce::Rectangle<float> mini ((float) w - 88.0f, 5.0f, 80.0f, (float) h - 11.0f);
@@ -461,9 +480,10 @@ void AtlasAudioProcessorEditor::paintListBoxItem (int row, juce::Graphics& g, in
     g.setColour (cream);
     g.setFont (lnf.labelFontRegular (15.0f));
     g.drawText ((isA ? "A  " : isB ? "B  " : "") + e.name, tx, 3, tw, 20, juce::Justification::centredLeft, true);
-    g.setColour (cream.withAlpha (0.5f));
+    const auto extra = rating.note.isNotEmpty() ? rating.note : e.folder;
+    g.setColour (rating.note.isNotEmpty() ? gold : cream.withAlpha (0.5f));
     g.setFont (lnf.labelFontRegular (12.0f));
-    g.drawText (juce::String (juce::roundToInt (e.ms)) + " ms" + (e.folder.isNotEmpty() ? u ("  ·  ") + e.folder : juce::String()), tx, 21, tw, 16, juce::Justification::centredLeft, true);
+    g.drawText (juce::String (juce::roundToInt (e.ms)) + " ms" + (extra.isNotEmpty() ? u ("  ·  ") + extra : juce::String()), tx, 21, tw, 16, juce::Justification::centredLeft, true);
 }
 
 // Zeile unter der Maus: ihre Kurve gestrichelt im Sichtfenster zeigen
