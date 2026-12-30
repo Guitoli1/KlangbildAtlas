@@ -18,15 +18,22 @@ daraus neue IRs. Audio Unit für Logic Pro (außerdem VST3 und Standalone), geba
 | **Impuls** | Zeitverlauf des Ergebnisses; goldene Linie ziehen kürzt die IR |
 | **Karte** | Jede IR als Punkt: links dunkel, rechts hell, unten schlank, oben bauchig. Anklicken lädt |
 | **Mikrofon** | Mehrere IRs derselben Box werden zu einer Fahrt, z. B. von der Mitte zum Rand. *Reihe finden* sucht die Stellungen im Ordner selbst, *Station dazu* nimmt den jetzigen Klang. Mikrofon ziehen, der Klang wandert stufenlos mit. *Fahrt sichern* schreibt eine `.kbmic`-Datei für Klangbild Box und den Kanalzug |
+| **Box tauschen** | Für fertige Aufnahmen: rechnet die alte Box heraus und setzt die aus Fach A und B ein. *Box hören* drücken und die Spur abspielen, Atlas hört 6 bis 24 Sekunden zu und sucht die Box in deiner Sammlung. Ein Klick auf das Feld zeigt die fünf wahrscheinlichsten, oder du gibst die alte Box selbst an (*aus Fach A/B*). Die Lautstärke bleibt gleich. *WAV sichern* schreibt den Tausch als IR |
+| **Passt in den Mix** | Ordnet die Sammlung danach, welche Box die Lücken in deinem Song füllt. Den Song ohne Gitarre als Datei laden, oder Atlas kurz auf die Stereo-Summe legen, die Gitarre stumm schalten und *Hören* drücken. Im Sichtfenster stehen dann Song (Fläche) und Gitarre (Linie). Die Ordnung gibt es danach auch in Box und Kanalzug |
 | **Aufräumen** | Findet IRs, die doppelt sind oder praktisch gleich klingen, und zeigt sie in Gruppen. Einer je Gruppe bleibt, die übrigen blendest du aus: Sie verschwinden aus allen Klangbild-Listen, **die Dateien bleiben liegen** und alte Projekte klingen wie bisher. *Ausgeblendete* holt sie zurück. Rechtsklick legt eine einzelne Datei nach Rückfrage in den Papierkorb |
 | **Regler** | A/B, **Boxengröße** (70–140 %, verschiebt die Resonanzen), Länge, Low Cut, High Cut, Ausgang |
 | **Schalter** | Klang *Bearbeitet/Original*, Phase *Minimal/Normal* (Minimalphase entfernt den Vorlauf), Phase B |
 | **WAV sichern** | Schreibt genau die IR, die gerade zu hören ist: Mono, 24 Bit, in der Projekt-Samplerate. Die Originale bleiben unverändert |
 
+![Passt in den Mix](docs/mix.png)
+
+- Wie gut klappt der Tausch? Ist die alte IR bekannt, blieb im Test ein Unterschied von rund 0,2 dB zur echten Aufnahme mit der neuen Box. Steckt die alte Box in
+  deiner Sammlung, stand sie bei zwölf Sekunden in zwei von drei Fällen auf Platz 1 und fast immer unter den ersten fünf. Ist sie nicht dabei, wird sie nur ungefähr geschätzt.
+- Am besten eine Stelle nehmen, an der die Gitarre allein und viel Verschiedenes spielt. Hall und mehrere Mikrofone erschweren das Erkennen.
 - Die Zwischenstufen einer Mikrofonfahrt sind berechnet, nicht gemessen: Der Frequenzgang wandert gleichmäßig von Station zu Station. Bis zu acht Stationen.
 - WAV, AIFF, FLAC. Dateien über 5 Sekunden gelten nicht als Boxen-IR und werden übersprungen; Stereo-IRs werden zu Mono gemischt.
 - Alle IRs werden auf gleiche Energie gebracht, damit der Vergleich nicht an der Lautstärke hängt.
-- Keine Latenz. Das Projekt merkt sich die Pfade der IRs, nicht die Dateien selbst.
+- Keine Latenz. Das Projekt merkt sich die Pfade der IRs, nicht die Dateien selbst. Die alte Box beim Tauschen steckt im Projekt.
 - Zum Bearbeiten gedacht, nicht zum Automatisieren: Außer *Ausgang* berechnet jeder Regler die IR neu.
 
 ### Signalweg in Logic

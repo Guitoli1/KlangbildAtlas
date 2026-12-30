@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <optional>
 #include "PluginProcessor.h"
 #include "VintageUI.h"
 #include "RatingUI.h"
@@ -9,11 +10,12 @@
 #include "BoxFit.h"
 #include "MicView.h"
 #include "Tidy.h"
+#include "SwapPanel.h"
 
 namespace atlas
 {
 using EntryPtr = std::shared_ptr<const IrEntry>;
-const juce::Colour colourA { 0xffff7a5c }, colourB { 0xff9ddc62 }, colourMix { 0xfff6ead0 }, colourHover { 0xff8fc7e8 };
+const juce::Colour colourA { 0xffff7a5c }, colourB { 0xff9ddc62 }, colourMix { 0xfff6ead0 }, colourHover { 0xff8fc7e8 }, colourSong { 0xff5f9ec4 }, colourOld { 0xffc79be0 };
 
 //==============================================================================
 // Das große Sichtfenster: Kurve (mit ziehbaren EQ-Punkten), Impuls oder Karte aller IRs
@@ -28,6 +30,8 @@ public:
     Mode getMode() const { return mode; }
     void setView (AtlasAudioProcessor::View v) { view = std::move (v); repaint(); }
     void setEntries (std::vector<EntryPtr> e);
+    // Beim Ordnen nach „Passt in den Mix“: Spektrum des Songs und der Gitarre mit dieser Box, im selben Maßstab
+    void setMix (std::optional<irtools::Curve> song, std::optional<irtools::Curve> guitar) { mixCurve = song; guitarCurve = guitar; repaint(); }
     void setPreview (EntryPtr e) { if (e != preview) { preview = e; repaint(); } }
     std::function<void (EntryPtr)> onPick;
     std::function<juce::Colour (const IrEntry&)> dotColour;          // gesetzt = Punkte danach färben („Passt zum Amp“)
@@ -71,6 +75,7 @@ private:
     AtlasAudioProcessor::View view;
     std::vector<EntryPtr> entries;
     EntryPtr preview, hoverDot;
+    std::optional<irtools::Curve> mixCurve, guitarCurve;
     float minX = -10, maxX = 10, minY = -10, maxY = 10;
     int hoverHandle = -1, dragHandle = -1;
 };
@@ -121,6 +126,7 @@ private:
     kb::BlindItem blindItem (const atlas::EntryPtr&) const;
     void updateBlindButton();
     void updateRows();
+    void updateMixView();
     bool findAmp();                       // Messwerte des zuletzt in Duo, Kompass oder Kanalzug geladenen Amps holen
     void pick (int row);
     void pick (atlas::EntryPtr);
@@ -145,6 +151,7 @@ private:
     std::vector<atlas::EntryPtr> all, rows;
     juce::File amp;
     irtools::Curve ampCurve {};
+    std::unique_ptr<mixfit::Judge> judge;   // gesetzt, solange nach dem Mix geordnet wird
     bool ampHasCab = false;
     int target = 0, libVersion = -1, viewVersion = -1, lastDone = -1;
     bool wasScanning = false;
@@ -162,6 +169,7 @@ private:
     juce::ListBox list { {}, this };
     atlas::Display display;
     atlas::MicView micView { proc, lnf };
+    atlas::SwapPanel swapPanel { proc, lnf };
     kb::Tidy tidy { lnf };
     kb::BlindTest blind { lnf };
     std::array<juce::File, 2> blindBefore;                           // was vor dem Blindtest in den Fächern lag

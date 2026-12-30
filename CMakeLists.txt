@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(KlangbildAtlas VERSION 1.4.0)
+project(KlangbildAtlas VERSION 1.5.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -50,6 +50,8 @@ target_sources(KlangbildAtlas PRIVATE
     Source/PluginEditor.cpp
     Source/Display.cpp
     Source/MicView.cpp
+    Source/BoxEar.cpp
+    Source/SwapPanel.cpp
     Source/Tidy.cpp
     Source/VintageUI.cpp)
 

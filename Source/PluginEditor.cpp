@@ -6,7 +6,7 @@ using atlas::EntryPtr;
 namespace
 {
 juce::String u (const char* s) { return juce::String::fromUTF8 (s); }
-enum Sort { byName = 1, darkFirst, brightFirst, bodyFirst, likeA, starsFirst, fitBalanced, fitCutting, fitSoft };
+enum Sort { byName = 1, darkFirst, brightFirst, bodyFirst, likeA, starsFirst, fitBalanced, fitCutting, fitSoft, fitMix };
 }
 
 AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
@@ -61,6 +61,7 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     sortBox.addItem ("Passt zum Amp: ausgewogen", fitBalanced);
     sortBox.addItem ("Passt zum Amp: setzt sich durch", fitCutting);
     sortBox.addItem ("Passt zum Amp: rund und weich", fitSoft);
+    sortBox.addItem ("Passt in den Mix", fitMix);
     sortBox.setSelectedId (byName, juce::dontSendNotification);
     sortBox.onChange = [this] { updateRows(); list.scrollToEnsureRowIsOnscreen (0); };
     addAndMakeVisible (sortBox);
@@ -77,6 +78,16 @@ AtlasAudioProcessorEditor::AtlasAudioProcessorEditor (AtlasAudioProcessor& p)
     micView.onFind = [this] { findSeries(); };
     micView.onSave = [this] { saveSeries(); };
     addChildComponent (micView);
+    swapPanel.getSlotIr = [this] (int s, double& rate, juce::String& name) { return proc.slotIr (s, rate, name); };
+    swapPanel.onSortByMix = [this] { sortBox.setSelectedId (fitMix, juce::sendNotificationSync); };
+    swapPanel.onChange = [this, was = proc.getMix().name] () mutable
+    {
+        // neuer Song: gleich danach ordnen
+        if (const auto& m = proc.getMix(); m.ok && m.name != was) sortBox.setSelectedId (fitMix, juce::dontSendNotification);
+        was = proc.getMix().name;
+        if (sortBox.getSelectedId() == fitMix) updateRows();
+    };
+    addAndMakeVisible (swapPanel);
 
     tidy.word = "IRs";
     tidy.hidden = &IrLibrary::hidden();
@@ -207,7 +218,7 @@ void AtlasAudioProcessorEditor::exportIr()
     juce::String name = view.slot[0].loaded ? view.slot[0].name : view.slot[1].name;
     if (view.slot[0].loaded && view.slot[1].loaded) name << " + " << view.slot[1].name;
     const auto dir = proc.library.getRoot().isDirectory() ? proc.library.getRoot() : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
-    chooser = std::make_unique<juce::FileChooser> ("Neue IR sichern", dir.getChildFile (juce::File::createLegalFileName (name + " (Atlas).wav")), "*.wav");
+    chooser = std::make_unique<juce::FileChooser> ("Neue IR sichern", dir.getChildFile (juce::File::createLegalFileName (name + (view.swapping ? " statt " + proc.getOldBox().name : juce::String()) + " (Atlas).wav")), "*.wav");
     juce::Component::SafePointer<AtlasAudioProcessorEditor> safe (this);
     chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                           [safe] (const juce::FileChooser& fc)
@@ -360,13 +371,27 @@ void AtlasAudioProcessorEditor::updateRows()
                { const int c = a->name.compareNatural (b->name); return c != 0 ? c < 0 : a->file.getFullPathName() < b->file.getFullPathName(); });
     display.dotColour = nullptr;
     const int mode = sortBox.getSelectedId();
+    judge.reset();
     if (mode >= fitBalanced)
     {
-        if (findAmp())
+        const bool known = findAmp(), byMix = mode == fitMix;
+        if (byMix && proc.getMix().ok)
+        {
+            std::vector<const irtools::Curve*> c;
+            for (auto& e : rows) c.push_back (&e->curve);
+            judge = std::make_unique<mixfit::Judge> (proc.getMix(), proc.beforeBox (known ? &ampCurve : nullptr), c);
+        }
+        if (byMix ? judge != nullptr : known)
         {
             std::map<juce::String, float> fit;
             std::vector<float> devs;
-            for (auto& e : rows) { const float d = boxfit::deviation (ampCurve, e->curve, mode - fitBalanced); fit[e->file.getFullPathName()] = d; devs.push_back (d); }
+            const auto tone = known ? ampCurve : mixfit::averageAmp();
+            for (auto& e : rows)
+            {
+                float d = boxfit::deviation (tone, e->curve, byMix ? boxfit::balanced : mode - fitBalanced);
+                if (byMix) d = judge->rate (e->curve, d);
+                fit[e->file.getFullPathName()] = d; devs.push_back (d);
+            }
             sortBy ([&fit] (const IrEntry& e) { return fit[e.file.getFullPathName()]; });
             std::sort (devs.begin(), devs.end());
             auto limit = [&devs] (double part) { return devs.empty() ? 0.0f : devs[(size_t) juce::jmin ((double) devs.size() - 1.0, part * (double) devs.size())]; };
@@ -377,8 +402,10 @@ void AtlasAudioProcessorEditor::updateRows()
                 const float d = it != fit.end() ? it->second : 99.0f;
                 return d <= a ? juce::Colour (0xff9ddc62) : d <= b ? juce::Colour (0xffd8d060) : d <= c ? juce::Colour (0xff9a8058) : juce::Colour (0xff5f5248);
             };
-            status = ampHasCab ? u ("In „") + amp.getFileNameWithoutExtension() + u ("“ steckt schon eine Box") : u ("Passend zu: ") + amp.getFileNameWithoutExtension();
+            status = byMix ? u ("Oben: füllt die Lücken in „") + proc.getMix().name + u ("“ am besten")
+                   : ampHasCab ? u ("In „") + amp.getFileNameWithoutExtension() + u ("“ steckt schon eine Box") : u ("Passend zu: ") + amp.getFileNameWithoutExtension();
         }
+        else if (byMix) status = u ("Erst oben den Song ohne Gitarre hören oder laden");
         else status = u ("Amp unbekannt: erst in Kompass, Duo oder Kanalzug einen Amp aus der Karte laden");
         statusTicks = 600;
     }
@@ -393,8 +420,15 @@ void AtlasAudioProcessorEditor::updateRows()
     }
     list.updateContent();
     list.repaint();
+    updateMixView();
     display.setEntries (rows);
     repaint();
+}
+
+void AtlasAudioProcessorEditor::updateMixView()
+{
+    if (judge == nullptr) { display.setMix ({}, {}); return; }
+    display.setMix (judge->songCurve(), view.ir.empty() ? std::optional<irtools::Curve>() : judge->guitar (view.curve));
 }
 
 bool AtlasAudioProcessorEditor::findAmp()
@@ -606,6 +640,7 @@ void AtlasAudioProcessorEditor::refresh()
         const auto oldA = view.slot[0].file;
         view = proc.getView();
         display.setView (view);
+        updateMixView();
         if (sortBox.getSelectedId() == likeA && oldA != view.slot[0].file && target == 1) updateRows();
         list.repaint();
         repaint();
@@ -623,7 +658,7 @@ void AtlasAudioProcessorEditor::timerCallback()
 bool AtlasAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
 {
     for (auto& f : files)
-        if (juce::File (f).isDirectory() || IrLibrary::isIrFile (juce::File (f))) return true;
+        if (juce::File (f).isDirectory() || IrLibrary::isIrFile (juce::File (f)) || juce::File (f).hasFileExtension ("mp3;m4a;caf")) return true;
     return false;
 }
 
@@ -637,6 +672,9 @@ void AtlasAudioProcessorEditor::filesDropped (const juce::StringArray& files, in
         const juce::File f (path);
         if (f.isDirectory()) { setFolder (f); return; }
         if (mic::isSeriesFile (f)) { openSeries (f); return; }
+        // Ein ganzer Song auf der Mix-Hälfte oder überhaupt eine lange Datei: der Mix, nicht eine IR
+        const auto local = swapPanel.getLocalPoint (this, juce::Point<int> (x, y));
+        if ((swapPanel.getLocalBounds().contains (local) && swapPanel.isMixSide (local)) || f.hasFileExtension ("mp3;m4a;caf")) { proc.readMix (f); return; }
         if (IrLibrary::isIrFile (f) && n++ < 2) { proc.loadIr (s, f); s = 1 - s; }
     }
 }
@@ -786,6 +824,7 @@ void AtlasAudioProcessorEditor::resized()
     const int W = getWidth();
     vuRight.setBounds (W - 36 - 200, 14, 200, 122);
     vuLeft.setBounds (W - 36 - 416, 14, 200, 122);
+    swapPanel.setBounds (344, 6, 396, 138);
     faceplate = { 24, 152, W - 48, getHeight() - 170 };
     auto inner = faceplate.reduced (24, 16);
     libArea = inner.removeFromLeft (310);

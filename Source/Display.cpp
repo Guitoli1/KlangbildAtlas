@@ -178,6 +178,29 @@ void Display::paintCurve (juce::Graphics& g)
 
     juce::Graphics::ScopedSaveState save (g);
     g.reduceClipRegion (r.expanded (1.0f).toNearestInt());
+    // Song als Fläche, die Gitarre darin als Linie: Wo sie herausschaut, ist sie zu hören
+    if (mixCurve)
+    {
+        const float lift = -8.0f - irtools::bandMean (*mixCurve, 100, 5000);
+        auto lifted = [lift] (irtools::Curve c) { for (float& v : c) v += lift; return c; };
+        auto fill = curvePath (lifted (*mixCurve));
+        g.setColour (colourSong.withAlpha (0.75f)); g.strokePath (fill, juce::PathStrokeType (1.2f));
+        fill.lineTo (r.getRight(), r.getBottom() + 80.0f); fill.lineTo (r.getX(), r.getBottom() + 80.0f); fill.closeSubPath();
+        g.setColour (colourSong.withAlpha (0.20f)); g.fillPath (fill);
+        if (guitarCurve) { g.setColour (colourSong.brighter (0.5f)); g.strokePath (curvePath (lifted (*guitarCurve)), juce::PathStrokeType (2.2f)); }
+        g.setFont (lnf.labelFont (12.0f, 0.1f));
+        g.setColour (colourSong); g.drawText ("SONG", r.reduced (8.0f, 6.0f), juce::Justification::topRight);
+        g.setColour (colourSong.brighter (0.5f)); g.drawText ("GITARRE IM SONG", r.reduced (8.0f, 6.0f).withTrimmedRight (48.0f), juce::Justification::topRight);
+    }
+    if (view.swapping)
+    {
+        g.setColour (colourOld);
+        juce::Path dashed;
+        const float dash[] = { 3.0f, 3.0f };
+        juce::PathStrokeType (1.6f).createDashedStroke (dashed, curvePath (view.old), dash, 2);
+        g.fillPath (dashed);
+        g.setFont (lnf.labelFont (12.0f, 0.1f)); g.drawText ("ALTE BOX", r.reduced (8.0f, 6.0f), juce::Justification::topLeft);
+    }
     const bool two = view.slot[0].loaded && view.slot[1].loaded;
     if (! view.ir.empty())
     {

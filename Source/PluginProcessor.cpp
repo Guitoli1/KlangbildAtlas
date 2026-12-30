@@ -60,6 +60,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AtlasAudioProcessor::createL
         add (bandId (b, "gain"), n + " Pegel", { -12.0f, 12.0f, 0.01f }, 0.0f, dbAttr());
         add (bandId (b, "q"), n + u (" Güte"), logRange (0.3f, 6.0f), b == 0 || b == 3 ? 0.7f : 1.0f, text ([] (float v) { return num (v, 2); }));
     }
+    l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "swap", 1 }, "Box tauschen", false));
     return l;
 }
 
@@ -70,6 +71,14 @@ AtlasAudioProcessor::AtlasAudioProcessor()
 {
     pOut = apvts.getRawParameterValue ("out");
     view.curve.fill (-90.0f);
+    detective.onDone = [this] { clues = detective.take(); useClues(); };
+    mixReader.onDone = [this] (mixfit::Mix m)
+    {
+        verdict = m.ok ? juce::String() : u ("Song nicht lesbar: ") + m.name;
+        if (m.ok) setMix (std::move (m));
+        earVersion++;
+    };
+    mix = mixfit::Mix::load();
     startTimerHz (30);
 }
 
@@ -104,13 +113,14 @@ std::vector<eq::Coeffs> AtlasAudioProcessor::editFilters (double rate) const
 std::vector<float> AtlasAudioProcessor::editSnapshot() const
 {
     std::vector<float> v;
-    for (auto* id : { "blend", "size", "length", "lowcut", "highcut", "edit", "minphase", "phase_b" }) v.push_back (value (id));
+    for (auto* id : { "blend", "size", "length", "lowcut", "highcut", "edit", "minphase", "phase_b", "swap" }) v.push_back (value (id));
+    v.push_back ((float) oldSerial);
     for (int b = 0; b < numBands; ++b)
         for (auto* w : { "freq", "gain", "q" }) v.push_back (value (bandId (b, w).toRawUTF8()));
     return v;
 }
 
-void AtlasAudioProcessor::timerCallback() { rebuild (false); }
+void AtlasAudioProcessor::timerCallback() { tick(); rebuild (false); }
 void AtlasAudioProcessor::updateNow()     { rebuild (false); }
 
 void AtlasAudioProcessor::rebuild (bool force)
@@ -167,6 +177,9 @@ void AtlasAudioProcessor::rebuild (bool force)
         for (auto& c : editFilters (sr)) irtools::filter (ir, c);
         if (edit) irtools::cut (ir, (int) (sr * value ("length") / 1000.0));
         irtools::normalise (ir);
+        view.curve = irtools::analyse (ir, sr);      // gezeigt wird die neue Box, auch beim Tauschen
+        view.swapping = value ("swap") > 0.5f && ! old.isEmpty();
+        if (view.swapping) { view.old = old.curve(); ir = boxear::swap (ir, old, sr); }
 
         juce::AudioBuffer<float> buf (1, (int) ir.size());
         buf.copyFrom (0, 0, ir.data(), (int) ir.size());
@@ -177,7 +190,7 @@ void AtlasAudioProcessor::rebuild (bool force)
 
     // 4. Anzeige
     view.rate = sr;
-    if (ir.empty()) view.curve.fill (-90.0f); else view.curve = irtools::analyse (ir, sr);
+    if (ir.empty()) { view.curve.fill (-90.0f); view.swapping = false; }
     view.ir = std::move (ir);
     viewVersion++;
 }
@@ -264,12 +277,128 @@ void AtlasAudioProcessor::clearIr (int s)
     rebuild (true);
 }
 
+//==============================================================================
+// Zuhören, Box tauschen, Mix
+void AtlasAudioProcessor::listen (Hearing h)
+{
+    what = h; verdict = {};
+    listener.start (sr);
+    earVersion++;
+}
+
+void AtlasAudioProcessor::stopListening()
+{
+    const auto h = std::exchange (what, nothing);
+    if (listener.seconds() < boxear::Listener::least)
+    {
+        listener.cancel();
+        verdict = u ("Zu wenig gehört, mindestens 6 Sekunden");
+    }
+    else if (auto x = listener.finish(); h == forBox)
+        detective.start (std::move (x), library.snapshot());
+    else
+    {
+        mixfit::Mix m;
+        m.name = u ("gehört am ") + juce::Time::getCurrentTime().formatted ("%d.%m., %H:%M");
+        m.level = boxear::level (x); m.ok = true;
+        setMix (std::move (m));
+    }
+    earVersion++;
+}
+
+void AtlasAudioProcessor::tick() { if (what != nothing && listener.isFull()) stopListening(); }
+
+// Klar wiedererkannt: genau diese IR herausrechnen. Sonst die Schätzung, die alle Möglichkeiten nach Wahrscheinlichkeit mischt
+void AtlasAudioProcessor::useClues()
+{
+    if (! clues.ok) return;
+    verdict = {};
+    irtools::Buf m; double rate = 48000;
+    if (clues.sure > 0.6f && ! clues.best.empty() && IrLibrary::read (clues.best[0].entry->file, m, rate, irtools::maxSeconds))
+        setOldBox (clues.best[0].entry->name, m, rate);
+    else
+        setOldBox (clues.guess);
+    if (auto* p = apvts.getParameter ("swap")) { p->beginChangeGesture(); p->setValueNotifyingHost (1.0f); p->endChangeGesture(); }
+}
+
+void AtlasAudioProcessor::setOldBox (const juce::String& name, const irtools::Buf& ir, double rate)
+{
+    auto o = boxear::Old::fromIr (name, ir, rate);
+    if (clues.ok) { o.heard = clues.heard; o.hasHeard = true; }
+    else if (old.hasHeard) { o.heard = old.heard; o.hasHeard = true; }
+    setOldBox (std::move (o));
+}
+
+void AtlasAudioProcessor::setOldBox (boxear::Old o)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        old = std::move (o);
+        ++oldSerial;
+        apvts.state.setProperty ("alteBox", old.isEmpty() ? juce::String() : old.toText(), nullptr);
+    }
+    rebuild (false);
+    earVersion++;
+}
+
+irtools::Curve AtlasAudioProcessor::beforeBox (const irtools::Curve* amp) const
+{
+    if (value ("swap") < 0.5f || old.isEmpty() || ! old.hasHeard) return mixfit::beforeBox (amp);
+    auto c = old.heard;
+    const auto o = old.curve();
+    for (size_t i = 0; i < c.size(); ++i) c[i] = juce::jlimit (-60.0f, 30.0f, c[i] - o[i]);
+    return c;
+}
+
+void AtlasAudioProcessor::setMix (mixfit::Mix m) { mix = std::move (m); mix.save(); verdict = {}; earVersion++; }
+void AtlasAudioProcessor::forgetMix() { mix = {}; mixfit::Mix::forget(); earVersion++; }
+void AtlasAudioProcessor::readMix (const juce::File& f) { verdict = {}; mixReader.start (f); earVersion++; }
+
+// Bis zu zwölf Stücke zu je acht Sekunden, über den ganzen Song verteilt
+void AtlasAudioProcessor::MixReader::run()
+{
+    mixfit::Mix m;
+    m.name = file.getFileNameWithoutExtension();
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    if (std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (file)); r != nullptr && r->sampleRate >= 8000 && r->numChannels > 0)
+    {
+        const auto piece = (juce::int64) (8.0 * r->sampleRate);
+        const int n = juce::jlimit (1, 12, (int) (r->lengthInSamples / piece));
+        irtools::Buf all;
+        for (int i = 0; i < n && ! threadShouldExit(); ++i)
+        {
+            const auto from = n == 1 ? (juce::int64) 0 : (r->lengthInSamples - piece) * i / (n - 1);
+            juce::AudioBuffer<float> b ((int) juce::jmin (2u, r->numChannels), (int) juce::jmin (piece, r->lengthInSamples));
+            if (! r->read (&b, 0, b.getNumSamples(), from, true, b.getNumChannels() > 1)) continue;
+            const auto x = irtools::resample (irtools::toMono (b), r->sampleRate / 48000.0);
+            all.insert (all.end(), x.begin(), x.end());
+        }
+        if (threadShouldExit()) return;
+        double e = 0;
+        for (float v : all) e += (double) v * v;
+        m.ok = all.size() > 48000 * 2 && e > 1.0e-3;
+        if (m.ok) m.level = boxear::level (all);
+    }
+    juce::MessageManager::callAsync ([safe = juce::WeakReference<MixReader> (this), m] { if (safe != nullptr && safe->onDone) safe->onDone (m); });
+}
+
 AtlasAudioProcessor::View AtlasAudioProcessor::getView() const { const juce::ScopedLock sl (lock); return view; }
+
+irtools::Buf AtlasAudioProcessor::slotIr (int s, double& rate, juce::String& name) const
+{
+    const juce::ScopedLock sl (lock);
+    rate = slots[(size_t) s].rate; name = view.slot[(size_t) s].name;
+    return slots[(size_t) s].raw;
+}
 
 bool AtlasAudioProcessor::exportWav (const juce::File& f) const
 {
-    const auto v = getView();
+    auto v = getView();
     if (v.ir.empty()) return false;
+    float peak = 0;                                // beim Tauschen kann die IR über 0 dBFS reichen
+    for (float x : v.ir) peak = juce::jmax (peak, std::abs (x));
+    if (peak > 0.98f) for (float& x : v.ir) x *= 0.98f / peak;
     const juce::TemporaryFile tmp (f);             // erst fertig schreiben, dann ersetzen
     {
         auto os = tmp.getFile().createOutputStream();
@@ -311,6 +440,8 @@ void AtlasAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     if (outCh > 1 && inCh == 1)
         buffer.copyFrom (1, 0, buffer, 0, 0, total);
     const int nCh = juce::jmin (2, outCh);
+
+    if (listener.isOn()) listener.feed (buffer.getReadPointer (0), nCh > 1 ? buffer.getReadPointer (1) : nullptr, total);
 
     if (micOn.load())
     {
@@ -355,8 +486,10 @@ void AtlasAudioProcessor::setStateInformation (const void* data, int size)
     auto xml = getXmlFromBinary (data, size);
     if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
         return;
-    const auto tree = juce::ValueTree::fromXml (*xml);
+    auto tree = juce::ValueTree::fromXml (*xml);
+    if (! tree.getChildWithProperty ("id", "swap").isValid()) tree.appendChild ({ "PARAM", { { "id", "swap" }, { "value", 0.0f } } }, nullptr);
     apvts.replaceState (tree);
+    setOldBox (boxear::Old::fromText (tree.getProperty ("alteBox").toString()));
     {
         mic::Series s;
         juce::MemoryBlock mb;
